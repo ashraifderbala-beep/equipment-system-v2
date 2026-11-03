@@ -406,7 +406,7 @@ const ACTION_LABELS = {
   'transfer.approve_return':'اعتماد عودة معدة', 'transfer.receive':'تأكيد استلام معدة', 'workshop.save':'حفظ تقرير ورشة', 'workshop.finish':'إنهاء إصلاح / طلب عودة',
   'report.unlock':'فتح قفل تقرير', 'equipment.add':'إضافة معدة', 'equipment.edit':'تعديل معدة', 'equipment.status':'تغيير حالة معدة',
   'equipment.archive':'أرشفة معدة', 'equipment.restore':'استرجاع معدة', 'equipment.import':'استيراد معدات',
-  'project.add':'إضافة مشروع', 'project.delete':'حذف مشروع', 'backup.download':'نسخة احتياطية', 'auth.login':'تسجيل دخول'
+  'admin.add':'إضافة مستخدم إدارة', 'admin.update':'تعديل صلاحيات مستخدم', 'admin.password':'تغيير كلمة مرور', 'project.add':'إضافة مشروع', 'project.delete':'حذف مشروع', 'backup.download':'نسخة احتياطية', 'auth.login':'تسجيل دخول'
 };
 function roleLabel(r){ return {admin:'إدارة', workshop:'ورشة', project:'مشروع'}[r] || r || ''; }
 async function logAction(action, entityType, entityId, summary, details, equipmentCode){
@@ -572,11 +572,24 @@ async function init(){
   }
   if(currentUser && currentUser.role==='admin'){
     // الإدارة تعتمد على جلسة موثّقة: لو لم تعد صالحة نعيد المستخدم لشاشة الدخول بدل أن يبدو مسجّلاً وهو غير مصرّح
-    let has = false;
-    try{ const {data} = await sb.auth.getSession(); has = !!(data && data.session); }catch(e){}
-    if(!has){
+    let sess = null;
+    try{ const {data} = await sb.auth.getSession(); sess = data && data.session; }catch(e){}
+    if(!sess){
       localStorage.removeItem('eq_user'); currentUser = null;
-      loginNotice = 'انتهت جلسة الإدارة على هذا الجهاز. سجّل الدخول بكلمة مرور الإدارة من جديد.';
+      loginNotice = 'انتهت جلسة الإدارة على هذا الجهاز. سجّل الدخول من جديد.';
+    } else {
+      // نجدّد الصلاحيات من قاعدة البيانات في كل فتح للنظام (ليأخذ الشخص أي تعديل أجراه مدير النظام)
+      try{
+        const prof = await loadAdminProfile(sess.user.id);
+        if(prof===null){
+          try{ await sb.auth.signOut({scope:'local'}); }catch(_){}
+          localStorage.removeItem('eq_user'); currentUser = null;
+          loginNotice = 'حسابك غير مفعّل كمستخدم إدارة أو تم إيقافه. تواصل مع مدير النظام.';
+        } else {
+          currentUser = adminUserFromProfile(prof, currentUser.name, sess.user.email, sess.user.id);
+          localStorage.setItem('eq_user', JSON.stringify(currentUser));
+        }
+      }catch(e){ console.warn('profile refresh failed, using cached permissions', e); if(!currentUser.perms) currentUser.perms = {}; }
     }
   }
   if(!currentUser){
@@ -624,7 +637,9 @@ function renderLogin(){
       ${opts.map(o=>`<option value="${esc(o)}">${esc(o)}</option>`).join('')}
     </select>
     <div id="adminPassWrap" style="display:none;">
-      <label>كلمة مرور الإدارة</label>
+      <label>البريد الإلكتروني لحساب الإدارة</label>
+      <input type="email" id="adminEmail" dir="ltr" placeholder="name@company.com" value="${esc(localStorage.getItem('eq_admin_email')||ADMIN_EMAIL)}">
+      <label>كلمة المرور</label>
       <input type="password" id="adminPass" placeholder="أدخل كلمة المرور">
     </div>
     <div style="margin-top:16px;"><button id="loginBtn" style="width:100%">دخول</button></div>
@@ -640,30 +655,70 @@ function renderLogin(){
     const errBox = document.getElementById('loginErr');
     errBox.textContent = '';
     if(!v){ errBox.textContent = 'يرجى اختيار اسم المشروع'; return; }
+    let adminUser = null;
     if(v===ADMIN_NAME){
+      const email = document.getElementById('adminEmail').value.trim();
       const pass = document.getElementById('adminPass').value;
-      const {error} = await sb.auth.signInWithPassword({email:ADMIN_EMAIL, password:pass});
-      if(error){ errBox.textContent = 'كلمة المرور غير صحيحة'; return; }
+      if(!email || !pass){ errBox.textContent = 'اكتب البريد الإلكتروني وكلمة المرور'; return; }
+      const {data:sin, error} = await sb.auth.signInWithPassword({email, password:pass});
+      if(error){ errBox.textContent = 'البريد الإلكتروني أو كلمة المرور غير صحيحة'; return; }
+      let prof;
+      try{ prof = await loadAdminProfile(sin.user.id); }
+      catch(e){ try{ await sb.auth.signOut({scope:'local'}); }catch(_){} errBox.textContent = 'تعذر التحقق من صلاحياتك، حاول مرة أخرى.'; return; }
+      if(prof===null){
+        try{ await sb.auth.signOut({scope:'local'}); }catch(_){}
+        errBox.textContent = 'هذا الحساب غير مفعّل كمستخدم إدارة. اطلب من مدير النظام تفعيله.';
+        return;
+      }
+      localStorage.setItem('eq_admin_email', email);
+      adminUser = adminUserFromProfile(prof, ADMIN_NAME, email, sin.user.id);
     }
     let role='project';
     if(v===ADMIN_NAME) role='admin';
     else if(v===WORKSHOP_CAPITAL || v===WORKSHOP_SUEZ) role='workshop';
-    currentUser = {name:v, role};
+    currentUser = adminUser || {name:v, role};
     localStorage.setItem('eq_user', JSON.stringify(currentUser));
-    try{ await Promise.race([logAction('auth.login','auth',null,'تسجيل دخول: '+v,{role}), new Promise(r=>setTimeout(r,1500))]); }catch(e){}
+    try{ await Promise.race([logAction('auth.login','auth',null,'تسجيل دخول: '+currentUser.name,{role}), new Promise(r=>setTimeout(r,1500))]); }catch(e){}
     location.reload();
   };
 }
 // scope:'local' = الخروج من هذا الجهاز فقط (الافتراضي في Supabase يُخرج الحساب من كل الأجهزة!)
 async function logout(){ loggingOut = true; try{ await sb.auth.signOut({scope:'local'}); }catch(e){} localStorage.removeItem('eq_user'); location.reload(); }
-// يتأكد أن جلسة الإدارة الموثّقة ما زالت صالحة قبل أي عملية كتابة
-async function ensureAdminSession(){
-  if(!currentUser || currentUser.role!=='admin') return true;
-  try{ const {data} = await sb.auth.getSession(); if(data && data.session) return true; }catch(e){}
-  alert('انتهت جلسة الإدارة على هذا الجهاز، لذلك لا يمكن تنفيذ الاعتماد أو التعديل. سجّل الدخول من جديد بكلمة مرور الإدارة.');
-  localStorage.removeItem('eq_user'); location.reload();
-  return false;
+// ---------- صلاحيات الإدارة (لكل شخص حساب وصلاحيات) ----------
+const PERM_KEYS = {approve:'can_approve', equipment:'can_edit_equipment', projects:'can_manage_projects', reports:'can_view_reports', unlock:'can_unlock', users:'can_manage_users'};
+const PERM_LABELS = {approve:'اعتماد/رفض النقل وعودة المعدات', equipment:'إدارة المعدات (إضافة/تعديل/أرشفة/استيراد)', projects:'إدارة المشاريع', reports:'التقارير وسجل العمليات والنسخ الاحتياطي', unlock:'فتح قفل تقارير الورشة', users:'إدارة مستخدمي الإدارة'};
+const PERM_SHORT = {approve:'اعتماد', equipment:'معدات', projects:'مشاريع', reports:'تقارير', unlock:'فتح قفل', users:'مستخدمون'};
+function allPerms(){ return {approve:true, equipment:true, projects:true, reports:true, unlock:true, users:true}; }
+function can(perm){ return !!(currentUser && currentUser.role==='admin' && currentUser.perms && currentUser.perms[perm]); }
+// يقرأ ملف الإدارة للحساب: كائن = مسموح، null = غير مسجّل/معطّل، 'legacy' = الجدول غير موجود بعد (لم يُشغَّل migration_9)
+async function loadAdminProfile(uid){
+  const {data, error} = await sb.from('admin_users').select('*').eq('auth_uid', uid).maybeSingle();
+  if(error){
+    if(/admin_users|42P01|PGRST205|schema cache|does not exist/i.test(String(error.message||'')+' '+String(error.code||''))) return 'legacy';
+    throw error;
+  }
+  if(!data || !data.active) return null;
+  const perms = {}; Object.entries(PERM_KEYS).forEach(([k,col])=>{ perms[k] = !!data[col]; });
+  return {uid, name:data.display_name, email:data.email, perms};
 }
+function adminUserFromProfile(prof, fallbackName, email, uid){
+  if(prof==='legacy') return {name:fallbackName||ADMIN_NAME, role:'admin', email, uid, perms:allPerms(), legacy:true};
+  return {name:prof.name, role:'admin', email:prof.email||email, uid:prof.uid, perms:prof.perms};
+}
+// يتأكد أن جلسة الإدارة الموثّقة ما زالت صالحة (ومعها الصلاحية المطلوبة) قبل أي عملية كتابة
+async function ensureAdminSession(perm){
+  if(!currentUser || currentUser.role!=='admin') return true;
+  let ok = false;
+  try{ const {data} = await sb.auth.getSession(); ok = !!(data && data.session); }catch(e){}
+  if(!ok){
+    alert('انتهت جلسة الإدارة على هذا الجهاز، لذلك لا يمكن تنفيذ الاعتماد أو التعديل. سجّل الدخول من جديد.');
+    localStorage.removeItem('eq_user'); location.reload();
+    return false;
+  }
+  if(perm && !can(perm)){ alert('ليس لديك صلاحية: '+PERM_LABELS[perm]); return false; }
+  return true;
+}
+
 
 // ---------- MAIN RENDER ----------
 function render(){
@@ -673,13 +728,16 @@ function render(){
   const tabs = [['dashboard','لوحة القيادة'],['equipment','المعدات']];
   if(role==='project' || role==='admin') tabs.push(['newtransfer','طلب نقل جديد']);
   tabs.push(['transfers', role==='admin' ? 'كل طلبات النقل' : 'طلباتي']);
-  if(role==='admin') tabs.push(['approvals','الموافقات']);
+  if(role==='admin' && can('approve')) tabs.push(['approvals','الموافقات']);
   if(role==='workshop') tabs.push(['workshop', 'ورشتي: '+currentUser.name]);
   if(role==='project') tabs.push(['external','إصلاحات الورش الخارجية']);
   if(role==='admin') tabs.push(['workshops','متابعة الورش']);
-  if(role==='admin') tabs.push(['reports','تقارير الإدارة']);
-  if(role==='admin') tabs.push(['manage','إدارة المعدات والمشاريع']);
-  if(role==='admin') tabs.push(['audit','سجل العمليات']);
+  if(role==='admin' && can('reports')) tabs.push(['reports','تقارير الإدارة']);
+  if(role==='admin' && (can('equipment') || can('projects') || can('reports'))) tabs.push(['manage','إدارة المعدات والمشاريع']);
+  if(role==='admin' && can('reports')) tabs.push(['audit','سجل العمليات']);
+  if(role==='admin' && can('users')) tabs.push(['admins','مستخدمو الإدارة']);
+  if(role==='admin') tabs.push(['account','حسابي']);
+  if(!tabs.some(x=>x[0]===currentTab)) currentTab = 'dashboard';
 
   let body = '';
   try{
@@ -694,6 +752,8 @@ function render(){
     else if(currentTab==='reports') body = renderReports();
     else if(currentTab==='manage') body = renderManage();
     else if(currentTab==='audit') body = renderAuditLog();
+    else if(currentTab==='admins') body = renderAdminUsers();
+    else if(currentTab==='account') body = renderMyAccount();
   }catch(e){ console.error(e); body = '<div class="card">حدث خطأ في عرض هذه الصفحة.</div>'; }
 
   app.innerHTML = `
@@ -718,7 +778,7 @@ function render(){
   `;
   attachHandlers();
 }
-function setTab(t){ currentTab=t; render(); window.scrollTo(0,0); if(t==='audit') loadAuditLog(true); }
+function setTab(t){ currentTab=t; render(); window.scrollTo(0,0); if(t==='audit') loadAuditLog(true); if(t==='admins') loadAdminUsers(); }
 
 // ---------- DASHBOARD ----------
 function scopedEquipment(){
@@ -764,7 +824,7 @@ function renderDashboard(){
   }
   const recentTr = tr.slice(0,6);
   const lb = localStorage.getItem('eq_last_backup');
-  const backupNag = (role==='admin' && (!lb || daysBetween(lb)>=7))
+  const backupNag = (can('reports') && (!lb || daysBetween(lb)>=7))
     ? `<div class="card" style="border-color:var(--danger);"><b>⚠️ تذكير:</b> ${lb ? 'مر '+daysBetween(lb)+' يوم على آخر نسخة احتياطية' : 'لم تُؤخذ نسخة احتياطية من هذا الجهاز بعد'}. افتح تبويب "إدارة المعدات والمشاريع" واضغط "نسخة Excel".</div>` : '';
   return `
   ${backupNag}
@@ -843,7 +903,7 @@ function fillEquipmentTable(){
       <td>${e.transferCount||0}</td>
       <td class="noprint">
         <button class="small secondary" onclick="openEquipmentDetail('${esc(e.code)}')">التفاصيل والسجل</button>
-        ${currentUser.role==='admin' ? `
+        ${can('equipment') ? `
         <button class="small secondary" onclick="openEditEquipment('${esc(e.code)}')">تعديل</button>
         <button class="small danger" onclick="archiveEquipment('${esc(e.code)}')">أرشفة</button>` : ''}
       </td>
@@ -870,11 +930,11 @@ async function openEquipmentDetail(code){
     ${e.photoAssetUrl ? `<img class="imgprev" src="${e.photoAssetUrl}">` : ''}
     <div class="section-title">سجل النقل (الهوستري)</div>
     <div id="histBox" class="timeline"><div class="muted">جارِ التحميل...</div></div>
-    ${currentUser.role==='admin' ? '<div class="section-title">سجل التعديلات والعمليات</div><div id="eqAuditBox" class="timeline"><div class="muted">جارِ التحميل...</div></div>' : ''}
+    ${can('reports') ? '<div class="section-title">سجل التعديلات والعمليات</div><div id="eqAuditBox" class="timeline"><div class="muted">جارِ التحميل...</div></div>' : ''}
     <div class="row noprint" style="margin-top:12px;"><button class="secondary" onclick="printModal()">🖨️ طباعة</button></div>
     </div>`;
   document.body.appendChild(modal);
-  if(currentUser.role==='admin') loadEquipmentAudit(e.code, modal);
+  if(can('reports')) loadEquipmentAudit(e.code, modal);
   const {data, error} = await sb.from('transfers').select('*').eq('equipment_code', e.code).order('requested_at',{ascending:false});
   const histBox = modal.querySelector('#histBox');
   if(error || !data || !data.length){ histBox.innerHTML = '<div class="muted">لا يوجد سجل نقل سابق لهذه المعدة.</div>'; return; }
@@ -1123,7 +1183,7 @@ function openTransferDetail(id){
    ${(t.parts&&t.parts.length)? `<div style="margin-top:8px;"><b>قطع الغيار:</b>${t.parts.map(x=>`<div class="muted">${esc(x.name)} — الكمية ${x.qty||0} × ${x.price||0} = ${costLine2(x.qty,x.price).toLocaleString()}</div>`).join('')}</div>`:''}
    ${((t.labor&&t.labor.length)||(t.parts&&t.parts.length))? `<div style="margin-top:6px;"><b>إجمالي تكلفة الإصلاح: ${((t.labor||[]).reduce((s,x)=>s+costLine(x.hours,x.rate),0)+(t.parts||[]).reduce((s,x)=>s+costLine2(x.qty,x.price),0)).toLocaleString()}</b></div>`:''}
    ${t.reportLocked? `<div class="card" style="background:var(--surface-2);margin-top:10px;">🔒 تقرير هذه المعدة معتمد نهائياً بواسطة ${esc(t.lockedBy)} في ${fmtDateTime(t.lockedAt)} — لا يمكن تعديل بيانات العمالة أو القطع بعد الآن.
-     ${currentUser.role==='admin' ? `<div class="row noprint" style="margin-top:8px;"><button class="secondary small" onclick="unlockReport('${t.id}')">فتح القفل للتعديل (للإدارة فقط)</button></div>` : ''}
+     ${can('unlock') ? `<div class="row noprint" style="margin-top:8px;"><button class="secondary small" onclick="unlockReport('${t.id}')">فتح القفل للتعديل (للإدارة فقط)</button></div>` : ''}
    </div>` : ''}
    ` : ''}
    ${(t.receivedAt || needsReceipt(t)) ? `<div class="section-title">الاستلام</div>${t.receivedAt ? `<div><b>تم الاستلام:</b> ${fmtDate(t.receivedAt)} بواسطة ${esc(t.receivedBy)}</div><div><b>الحالة عند الاستلام:</b> ${esc(t.receiptCondition)||'—'}</div>${t.receiptNotes?`<div><b>ملاحظات:</b> ${esc(t.receiptNotes)}</div>`:''}${t.receiptPhotoUrl?`<img class="imgprev" src="${t.receiptPhotoUrl}">`:''}` : '<div class="muted">بانتظار تأكيد استلام المشروع المستقبل.</div>'}` : ''}
@@ -1159,7 +1219,7 @@ function renderApprovals(){
     </div>`).join('');
 }
 async function unlockReport(id){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('unlock'))) return;
   if(!confirm('فتح القفل يسمح بتعديل بيانات العمالة والقطع لهذا التقرير مرة أخرى. متابعة؟')) return;
   const {error} = await sb.from('transfers').update({report_locked:false}).eq('id', id);
   if(error){ alert('حدث خطأ: '+error.message); return; }
@@ -1180,7 +1240,7 @@ async function claimTransfer(id, expectedStatus, patch){
   return true;
 }
 async function decideTransferImpl(id, approve){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('approve'))) return;
   const t = transfersMap[id]; if(!t) return;
   const notes = document.getElementById('notes_'+id)?.value.trim() || '';
   if(!approve && !notes){ alert('يرجى كتابة سبب الرفض'); return; }
@@ -1793,7 +1853,7 @@ function renderManage(){
   const allLocs = [WORKSHOP_CAPITAL, WORKSHOP_SUEZ].concat(allProjectLocations());
   const archived = archivedList();
   return `<div data-form="1">
-  <div class="card">
+  ${can('reports') ? `  <div class="card">
     <h3>💾 نسخة احتياطية كاملة</h3>
     <p class="muted">خطة Supabase المجانية لا تتضمن نسخاً احتياطية تلقائية، فخذ نسخة أسبوعياً على الأقل واحفظها في مكان آمن. النسخة تشمل المعدات (حتى المؤرشفة) وكل طلبات النقل بتفاصيلها والمشاريع.</p>
     <div class="row">
@@ -1802,28 +1862,28 @@ function renderManage(){
     </div>
     <div class="hint" style="margin-top:8px;">${lastBackupText()}</div>
   </div>
-
-  <div class="card">
+` : ''}
+  ${can('reports') ? `  <div class="card">
     <h3>📧 استهلاك رسائل الإيميل هذا الشهر</h3>
     <div id="emailUsage" class="muted">جارِ التحميل...</div>
   </div>
-
-  <div class="card">
+` : ''}
+  ${can('equipment') ? `  <div class="card">
     <h3>🗄️ المعدات المؤرشفة (${archived.length})</h3>
     ${archived.length ? `<div class="tablewrap"><table><thead><tr><th>الكود</th><th>الاسم</th><th>أُرشفت بواسطة</th><th></th></tr></thead><tbody>
       ${archived.map(e=>`<tr><td>${esc(e.code)}</td><td>${esc(e.name)}</td><td class="muted">${esc(e.archivedBy||'—')} ${e.archivedAt? '- '+fmtDate(e.archivedAt):''}</td><td><button class="small secondary" onclick="restoreEquipment('${esc(e.code)}')">استرجاع</button></td></tr>`).join('')}
     </tbody></table></div>` : '<div class="muted">لا توجد معدات مؤرشفة. الأرشفة تخفي المعدة وتحفظ سجلها بدل الحذف النهائي.</div>'}
   </div>
-
-  <div class="card">
+` : ''}
+  ${can('equipment') ? `  <div class="card">
     <h3>📥 استيراد معدات من ملف Excel</h3>
     <p class="muted">يقبل نفس تنسيق ملف "قاعدة بيانات المعدات" الأصلي. سيتم تحديث المعدات الموجودة (بنفس الكود) وإضافة الجديدة، وإضافة أي مشاريع جديدة تلقائياً لقائمة المشاريع.</p>
     <input type="file" id="importFile" accept=".xlsx,.xls">
     <div style="margin-top:10px;"><button class="secondary" onclick="handleImportFile()">معاينة الملف</button></div>
     <div id="importPreview"></div>
   </div>
-
-  <div class="card">
+` : ''}
+  ${can('equipment') ? `  <div class="card">
     <h3>إضافة معدة جديدة</h3>
     <div class="two-col">
       <div><label>كود المعدة <span class="req">*</span></label><input id="addCode" placeholder="مثال: 1/2/099"></div>
@@ -1852,8 +1912,8 @@ function renderManage(){
     <label>اسم السائق</label><input id="addDriver">
     <div style="margin-top:12px;"><button onclick="addEquipment()">إضافة المعدة</button></div>
   </div>
-
-  <div class="card">
+` : ''}
+  ${can('projects') ? `  <div class="card">
     <h3>إضافة مشروع / موقع جديد</h3>
     <div class="row">
       <input id="newProjName" placeholder="اسم المشروع الجديد">
@@ -1863,11 +1923,11 @@ function renderManage(){
     <div>${allProjectLocations().map(p=>`<span class="chip" style="display:inline-flex;align-items:center;gap:6px;">${esc(p)} <button class="small danger" style="padding:1px 7px;" onclick="deleteProject('${esc(p)}')">✕</button></span>`).join(' ') || '<span class="muted">لا توجد مشاريع مضافة يدوياً بعد</span>'}</div>
     <p class="hint">حذف مشروع من هنا يزيله فقط من قائمة الاختيار عند إنشاء طلب نقل جديد، ولا يحذف أي معدات موجودة به بالفعل.</p>
   </div>
-
-  <div class="card">
+` : ''}
+  ${can('equipment') ? `  <div class="card">
     <h3>تعديل أو أرشفة معدة موجودة</h3>
     <p class="muted">من تبويب "المعدات" اضغط زر "تعديل" أو "أرشفة" بجانب أي معدة.</p>
-  </div>
+  </div>` : ''}
   </div>`;
 }
 // ---------- عرض سجل العمليات (للإدارة) ----------
@@ -1980,6 +2040,111 @@ async function loadEquipmentAudit(code, modal){
   }catch(e){ box.innerHTML = '<div class="muted">سجل العمليات غير متاح بعد (شغّل migration_7_phase2.sql).</div>'; }
 }
 
+// ---------- مستخدمو الإدارة وحسابي ----------
+let adminUsersState = {rows:[], loading:false, error:null};
+function permChecks(cls, cur){
+  return Object.entries(PERM_LABELS).map(([k,l])=>`<label style="display:flex;align-items:center;gap:8px;font-weight:400;margin:4px 0;"><input type="checkbox" class="${cls}" data-p="${k}" ${cur&&cur[k]?'checked':''} style="width:auto;"> ${l}</label>`).join('');
+}
+function renderAdminUsers(){
+  return `
+  <div class="card" data-form="1">
+    <h3>👥 مستخدمو الإدارة وصلاحياتهم</h3>
+    <p class="muted">كل شخص يدخل بحسابه الشخصي (بريد وكلمة مرور)، وتحدد هنا ما يُسمح له به. تُطبَّق الصلاحيات في قاعدة البيانات نفسها، وأي عملية تظهر في سجل العمليات باسمه الحقيقي. التعديل يظهر للشخص عند فتحه النظام في المرة القادمة.</p>
+    <div id="adminUsersBox"><div class="muted">جارِ التحميل...</div></div>
+  </div>
+  <div class="card" data-form="1">
+    <h3>➕ إضافة مستخدم إدارة</h3>
+    <ol class="muted" style="line-height:2;padding-right:20px;">
+      <li>في Supabase: Authentication ← Users ← Add user ← اكتب بريده وكلمة مرور له وفعّل <b>Auto Confirm User</b>.</li>
+      <li>ارجع هنا، اكتب نفس البريد والاسم، وحدد صلاحياته، ثم اضغط "إضافة".</li>
+    </ol>
+    <div class="row"><div><label>البريد الإلكتروني</label><input id="adEmail" dir="ltr" placeholder="name@company.com"></div>
+      <div><label>الاسم الظاهر في السجل</label><input id="adName" placeholder="مثال: المهندس أحمد محسن"></div></div>
+    <div style="margin-top:6px;">${permChecks('ad-perm', {})}</div>
+    <div style="margin-top:12px;"><button onclick="addAdminUser()">إضافة المستخدم</button></div>
+  </div>`;
+}
+function drawAdminUsers(){
+  const box = document.getElementById('adminUsersBox'); if(!box) return;
+  const st = adminUsersState;
+  if(st.loading && !st.rows.length){ box.innerHTML = '<div class="muted">جارِ التحميل...</div>'; return; }
+  if(st.error){ box.innerHTML = '<span style="color:var(--danger)">'+esc(st.error)+'</span><div class="hint">لو هذه أول مرة، شغّل ملف migration_9_phase4.sql في Supabase.</div>'; return; }
+  box.innerHTML = '<div class="tablewrap"><table><thead><tr><th>الاسم</th><th>البريد</th><th>فعّال</th><th>الصلاحيات</th><th></th></tr></thead><tbody>'+
+    st.rows.map(r=>`<tr data-uid="${esc(r.auth_uid)}">
+      <td><input class="au-name" value="${esc(r.display_name)}" style="min-width:140px;">${currentUser.uid===r.auth_uid?'<div class="muted">(أنت)</div>':''}</td>
+      <td class="muted" dir="ltr">${esc(r.email||'')}</td>
+      <td><input type="checkbox" class="au-active" ${r.active?'checked':''} style="width:auto;"></td>
+      <td>${Object.keys(PERM_KEYS).map(k=>`<label style="display:inline-flex;align-items:center;gap:4px;font-weight:400;margin:2px 8px 2px 0;"><input type="checkbox" class="au-perm" data-p="${k}" ${r[PERM_KEYS[k]]?'checked':''} style="width:auto;"> ${PERM_SHORT[k]}</label>`).join('')}</td>
+      <td><button class="small" onclick="saveAdminUser('${esc(r.auth_uid)}')">حفظ</button></td></tr>`).join('')+'</tbody></table></div>'+
+    (st.rows.some(r=>String(r.email||'').toLowerCase()===String(ADMIN_EMAIL).toLowerCase() && r.active) ? '<div class="hint" style="margin-top:8px;">⚠️ الحساب المشترك القديم ('+esc(ADMIN_EMAIL)+') ما زال فعّالاً بكل الصلاحيات. بعد أن ينتقل كل شخص لحسابه الشخصي، أوقفه من خانة "فعّال".</div>' : '');
+}
+async function loadAdminUsers(){
+  adminUsersState = {rows:[], loading:true, error:null}; drawAdminUsers();
+  try{
+    const {data, error} = await sb.from('admin_users').select('*').order('created_at', {ascending:true});
+    if(error) throw error;
+    adminUsersState.rows = data || [];
+  }catch(e){ adminUsersState.error = 'تعذر تحميل المستخدمين: '+(e.message||e); }
+  adminUsersState.loading = false; drawAdminUsers();
+}
+async function saveAdminUser(uid){
+  if(!(await ensureAdminSession('users'))) return;
+  const tr = document.querySelector('tr[data-uid="'+uid+'"]'); if(!tr) return;
+  const patch = {display_name: tr.querySelector('.au-name').value.trim(), active: tr.querySelector('.au-active').checked};
+  if(!patch.display_name){ alert('اكتب الاسم'); return; }
+  Object.entries(PERM_KEYS).forEach(([k,col])=>{ patch[col] = tr.querySelector('.au-perm[data-p="'+k+'"]').checked; });
+  const {data, error} = await sb.from('admin_users').update(patch).eq('auth_uid', uid).select('auth_uid');
+  if(error){ alert(error.message); await loadAdminUsers(); return; }
+  if(!data || !data.length){ alert('لم يتم الحفظ (لا توجد صلاحية).'); return; }
+  logAction('admin.update','admin',uid,'تعديل صلاحيات المستخدم '+patch.display_name,{patch},null);
+  alert('تم الحفظ. تظهر التعديلات للشخص عند فتحه النظام في المرة القادمة.');
+  await loadAdminUsers();
+}
+async function addAdminUser(){
+  if(!(await ensureAdminSession('users'))) return;
+  const email = document.getElementById('adEmail').value.trim();
+  const name = document.getElementById('adName').value.trim();
+  if(!email || !name){ alert('اكتب البريد والاسم'); return; }
+  const perms = {}; document.querySelectorAll('.ad-perm').forEach(c=>{ perms[c.dataset.p] = c.checked; });
+  const {error} = await sb.rpc('add_admin_user', {p_email:email, p_name:name, p_perms:perms});
+  if(error){ alert(error.message); return; }
+  logAction('admin.add','admin',null,'إضافة مستخدم إدارة: '+name+' ('+email+')',{perms},null);
+  alert('تمت الإضافة. يدخل المستخدم من شاشة الدخول باختيار "الإدارة" ثم بريده وكلمة مروره.');
+  document.getElementById('adEmail').value=''; document.getElementById('adName').value='';
+  await loadAdminUsers();
+}
+function renderMyAccount(){
+  const perms = Object.keys(PERM_LABELS).filter(k=>can(k));
+  const shared = String(currentUser.email||'').toLowerCase()===String(ADMIN_EMAIL).toLowerCase();
+  return `
+  <div class="card">
+    <h3>👤 حسابي</h3>
+    <div><b>الاسم:</b> ${esc(currentUser.name)}</div>
+    <div><b>البريد:</b> <span dir="ltr">${esc(currentUser.email||'—')}</span></div>
+    <div class="section-title">صلاحياتي</div>
+    ${perms.length ? '<ul style="line-height:2;padding-right:20px;">'+perms.map(k=>'<li>'+esc(PERM_LABELS[k])+'</li>').join('')+'</ul>' : '<div class="muted">عرض فقط (بدون صلاحيات تنفيذ).</div>'}
+    ${currentUser.legacy ? '<div class="hint">وضع التوافق: لم يُشغَّل ملف migration_9_phase4.sql بعد، لذلك تُعامَل كل حسابات الإدارة بكل الصلاحيات.</div>' : ''}
+  </div>
+  <div class="card" data-form="1">
+    <h3>🔑 تغيير كلمة المرور</h3>
+    ${shared ? '<div class="hint" style="color:var(--danger);">هذا هو الحساب المشترك: تغيير كلمة مروره يؤثر على كل من يستخدمه.</div>' : ''}
+    <label>كلمة المرور الجديدة (8 أحرف على الأقل)</label><input type="password" id="newPass1" autocomplete="new-password">
+    <label>تأكيد كلمة المرور</label><input type="password" id="newPass2" autocomplete="new-password">
+    <div style="margin-top:12px;"><button onclick="changeMyPassword()">تغيير كلمة المرور</button></div>
+  </div>`;
+}
+async function changeMyPassword(){
+  if(!(await ensureAdminSession())) return;
+  const a = document.getElementById('newPass1').value, b = document.getElementById('newPass2').value;
+  if(a.length < 8){ alert('كلمة المرور يجب ألا تقل عن 8 أحرف'); return; }
+  if(a !== b){ alert('كلمتا المرور غير متطابقتين'); return; }
+  const {error} = await sb.auth.updateUser({password:a});
+  if(error){ alert('تعذر تغيير كلمة المرور: '+error.message); return; }
+  logAction('admin.password','admin',currentUser.uid,'تغيير كلمة مرور الحساب '+currentUser.name,null,null);
+  alert('تم تغيير كلمة المرور.');
+  document.getElementById('newPass1').value=''; document.getElementById('newPass2').value='';
+}
+
 // ---------- النسخ الاحتياطي ----------
 async function downloadBackup(kind){
   try{
@@ -2072,7 +2237,7 @@ function handleImportFile(){
   reader.readAsArrayBuffer(file);
 }
 async function confirmImport(){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('equipment'))) return;
   if(!pendingImportRows || !pendingImportRows.length){ alert('لا توجد بيانات جاهزة للاستيراد'); return; }
   const prevBox = document.getElementById('importPreview');
   prevBox.innerHTML = '<div class="muted" style="margin-top:10px;">جارِ الاستيراد... قد يستغرق دقيقة حسب عدد المعدات.</div>';
@@ -2103,7 +2268,7 @@ async function confirmImport(){
 }
 
 async function addEquipment(){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('equipment'))) return;
   const code = document.getElementById('addCode').value.trim();
   const name = document.getElementById('addName').value.trim();
   if(!code || !name){ alert('كود المعدة واسمها إلزاميان'); return; }
@@ -2165,7 +2330,7 @@ function openEditEquipment(code){
   document.body.appendChild(modal);
 }
 async function saveEditEquipment(code, btn){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('equipment'))) return;
   const patch = {
     name: document.getElementById('editName').value.trim(),
     brand: document.getElementById('editBrand').value.trim(),
@@ -2189,7 +2354,7 @@ async function saveEditEquipment(code, btn){
   await fetchAll(); render();
 }
 async function archiveEquipment(code){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('equipment'))) return;
   if(!confirm('سيتم نقل هذه المعدة إلى الأرشيف وإخفاؤها من القوائم والأعداد. سجلها وتاريخ نقلها يبقيان محفوظين، ويمكنك استرجاعها في أي وقت من تبويب الإدارة. متابعة؟')) return;
   const {data, error} = await sb.from('equipment')
     .update({archived:true, archived_at:new Date().toISOString(), archived_by:currentUser.name})
@@ -2203,7 +2368,7 @@ async function archiveEquipment(code){
   await fetchAll(); render();
 }
 async function restoreEquipment(code){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('equipment'))) return;
   const {data, error} = await sb.from('equipment')
     .update({archived:false, archived_at:null, archived_by:null})
     .eq('code', code).select('code');
@@ -2212,7 +2377,7 @@ async function restoreEquipment(code){
   await fetchAll(); render();
 }
 async function addProject(){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('projects'))) return;
   const name = document.getElementById('newProjName').value.trim();
   if(!name){ alert('يرجى كتابة اسم المشروع'); return; }
   const {error} = await sb.from('projects').upsert({name}, {onConflict:'name'});
@@ -2222,7 +2387,7 @@ async function addProject(){
   await fetchAll(); render();
 }
 async function deleteProject(name){
-  if(!(await ensureAdminSession())) return;
+  if(!(await ensureAdminSession('projects'))) return;
   if(!confirm('حذف "'+name+'" من قائمة المشاريع؟')) return;
   const {data:delRows, error} = await sb.from('projects').delete().eq('name', name).select('name');
   if(error){ alert('حدث خطأ: '+error.message); return; }
@@ -2236,6 +2401,7 @@ function attachHandlers(){
   renderNotifBell();
   if(document.getElementById('emailUsage')) loadEmailUsage();
   if(document.getElementById('auditTbody')) drawAuditRows();
+  if(document.getElementById('adminUsersBox')) drawAdminUsers();
   if(document.getElementById('wsEqBody')) fillWorkshopEq();
   document.querySelectorAll('select.searchable').forEach(enhanceSearchable);
   if(currentTab==='reports'){ setTimeout(initReportCharts, 0); } else { destroyCharts(); }
@@ -2391,6 +2557,9 @@ window.loadAuditLog = loadAuditLog;
 window.showAuditDetails = showAuditDetails;
 window.exportAuditExcel = exportAuditExcel;
 window.render = render;
+window.saveAdminUser = saveAdminUser;
+window.addAdminUser = addAdminUser;
+window.changeMyPassword = changeMyPassword;
 window.openReceiptModal = openReceiptModal;
 window.saveReceipt = saveReceipt;
 window.openTransferSlip = openTransferSlip;
