@@ -121,6 +121,8 @@ const EMAILJS_SERVICE_ID = CFG.EMAILJS_SERVICE_ID || 'YOUR_EMAILJS_SERVICE_ID';
 const EMAILJS_TEMPLATE_ID = CFG.EMAILJS_TEMPLATE_ID || 'YOUR_EMAILJS_TEMPLATE_ID';
 const EMAIL_MONTHLY_LIMIT = CFG.EMAIL_MONTHLY_LIMIT || 200;
 const ADMIN_NOTIFY_EMAILS = CFG.ADMIN_NOTIFY_EMAILS || [];
+const DUE_SOON_DAYS = CFG.DUE_SOON_DAYS || 60;      // تنبيه الترخيص قبل الانتهاء بهذه المدة
+const MAINT_SOON_DAYS = CFG.MAINT_SOON_DAYS || 14; // تنبيه الصيانة قبل الاستحقاق بهذه المدة
 try{ if(window.emailjs && !EMAILJS_PUBLIC_KEY.startsWith('YOUR_')) emailjs.init(EMAILJS_PUBLIC_KEY); }catch(e){ console.warn('emailjs init failed', e); }
 // ======================================================
 
@@ -248,6 +250,7 @@ document.addEventListener('input', function(e){
 let currentUser = JSON.parse(localStorage.getItem('eq_user')||'null');
 let loggingOut = false, loginNotice = '';
 let equipmentMap = {};
+let hasDueColumns = false;   // هل تم تشغيل migration_10 (أعمدة التراخيص والصيانة)؟
 let transfersMap = {};
 let currentTab = 'dashboard';
 let uploadingFlag = false;
@@ -277,7 +280,7 @@ async function fetchTable(table, orderCol, desc){
   for(let from=0; ; from+=size){
     let q = sb.from(table).select('*');
     if(orderCol) q = q.order(orderCol, {ascending: !desc});
-    if(table==='transfers') q = q.order('id', {ascending:true});
+    if(table==='transfers' || table==='maintenance_log') q = q.order('id', {ascending:true});
     const {data, error} = await q.range(from, from+size-1);
     if(error) throw error;
     rows.push(...(data||[]));
@@ -293,6 +296,7 @@ async function fetchAll(){
       sb.from('projects').select('*')
     ]);
     if(prRes.error) console.warn('projects table not found yet - run migration_2 sql', prRes.error);
+    if(eqRows.length) hasDueColumns = ('license_end_date' in eqRows[0]);
     const eqMap = {}; eqRows.forEach(r=>{ eqMap[r.code] = eqFromRow(r); });
     const trMap = {}; trRows.forEach(r=>{ trMap[r.id] = trFromRow(r); });
     equipmentMap = eqMap; transfersMap = trMap;
@@ -307,7 +311,9 @@ function eqFromRow(r){
     license:r.license, project:r.project, locationType:effLocType(r.project, r.location_type), status:r.status, chassis:r.chassis,
     eng:r.eng, driver:r.driver, archived:!!r.archived, archivedAt:r.archived_at, archivedBy:r.archived_by, transferCount:r.transfer_count, lastMoveAt:r.last_move_at, statusUpdatedBy:r.status_updated_by, statusUpdatedAt:r.status_updated_at,
     lastMaintenanceDate:r.last_maintenance_date, lastMaintenanceMeter:r.last_maintenance_meter,
-    lastFilterChanged:r.last_filter_changed, accessories:r.accessories, photoAssetUrl:r.photo_url};
+    lastFilterChanged:r.last_filter_changed, accessories:r.accessories, photoAssetUrl:r.photo_url,
+    licenseEndDate:r.license_end_date||'', licenseUpdatedBy:r.license_updated_by, licenseUpdatedAt:r.license_updated_at,
+    maintEveryDays:r.maint_every_days, maintEveryMeter:r.maint_every_meter};
 }
 function trFromRow(r){
   return {id:r.id, equipmentCode:r.equipment_code, equipmentName:r.equipment_name, transferType:r.transfer_type,
@@ -406,7 +412,7 @@ const ACTION_LABELS = {
   'transfer.approve_return':'اعتماد عودة معدة', 'transfer.receive':'تأكيد استلام معدة', 'workshop.save':'حفظ تقرير ورشة', 'workshop.finish':'إنهاء إصلاح / طلب عودة',
   'report.unlock':'فتح قفل تقرير', 'equipment.add':'إضافة معدة', 'equipment.edit':'تعديل معدة', 'equipment.status':'تغيير حالة معدة',
   'equipment.archive':'أرشفة معدة', 'equipment.restore':'استرجاع معدة', 'equipment.import':'استيراد معدات',
-  'admin.add':'إضافة مستخدم إدارة', 'admin.update':'تعديل صلاحيات مستخدم', 'admin.password':'تغيير كلمة مرور', 'project.add':'إضافة مشروع', 'project.delete':'حذف مشروع', 'backup.download':'نسخة احتياطية', 'auth.login':'تسجيل دخول'
+  'license.renew':'تجديد ترخيص', 'maintenance.add':'تسجيل صيانة', 'maintenance.schedule':'ضبط جدول صيانة', 'dues.digest':'إرسال ملخص الاستحقاقات', 'admin.add':'إضافة مستخدم إدارة', 'admin.update':'تعديل صلاحيات مستخدم', 'admin.password':'تغيير كلمة مرور', 'project.add':'إضافة مشروع', 'project.delete':'حذف مشروع', 'backup.download':'نسخة احتياطية', 'auth.login':'تسجيل دخول'
 };
 function roleLabel(r){ return {admin:'إدارة', workshop:'ورشة', project:'مشروع'}[r] || r || ''; }
 async function logAction(action, entityType, entityId, summary, details, equipmentCode){
@@ -725,7 +731,7 @@ function render(){
   if(!currentUser){ renderLogin(); return; }
   formDirty = false; pendingRender = false; hideRefreshBanner();
   const role = currentUser.role;
-  const tabs = [['dashboard','لوحة القيادة'],['equipment','المعدات']];
+  const tabs = [['dashboard','لوحة القيادة'],['equipment','المعدات'],['dues','الاستحقاقات']];
   if(role==='project' || role==='admin') tabs.push(['newtransfer','طلب نقل جديد']);
   tabs.push(['transfers', role==='admin' ? 'كل طلبات النقل' : 'طلباتي']);
   if(role==='admin' && can('approve')) tabs.push(['approvals','الموافقات']);
@@ -751,6 +757,7 @@ function render(){
     else if(currentTab==='external') body = renderExternalRepairs();
     else if(currentTab==='reports') body = renderReports();
     else if(currentTab==='manage') body = renderManage();
+    else if(currentTab==='dues') body = renderDues();
     else if(currentTab==='audit') body = renderAuditLog();
     else if(currentTab==='admins') body = renderAdminUsers();
     else if(currentTab==='account') body = renderMyAccount();
@@ -778,7 +785,7 @@ function render(){
   `;
   attachHandlers();
 }
-function setTab(t){ currentTab=t; render(); window.scrollTo(0,0); if(t==='audit') loadAuditLog(true); if(t==='admins') loadAdminUsers(); }
+function setTab(t){ currentTab=t; render(); window.scrollTo(0,0); if(t==='audit') loadAuditLog(true); if(t==='admins') loadAdminUsers(); if(t==='dues') loadDues(); }
 
 // ---------- DASHBOARD ----------
 function scopedEquipment(){
@@ -821,6 +828,10 @@ function renderDashboard(){
       [tr.filter(t=>needsReceipt(t) && t.toLocation===me).length,'بانتظار تأكيد استلامك'],
       [tr.length,'إجمالي عمليات النقل']
     ];
+  }
+  if(hasDueColumns && role!=='workshop'){
+    const lc = licenseCounts(role==='admin' ? allEq.filter(isActiveEq) : eq.filter(isActiveEq));
+    if(lc.total>0) stats.push([lc.expired+lc.soon, 'تراخيص منتهية أو تنتهي خلال '+DUE_SOON_DAYS+' يوم']);
   }
   const recentTr = tr.slice(0,6);
   const lb = localStorage.getItem('eq_last_backup');
@@ -928,6 +939,7 @@ async function openEquipmentDetail(code){
       <div><b>الشاسيه:</b> ${esc(e.chassis)}</div><div><b>رقم الموتور:</b> ${esc(e.eng)}</div><div><b>السائق:</b> ${esc(e.driver)}</div>
     </div>
     ${e.photoAssetUrl ? `<img class="imgprev" src="${e.photoAssetUrl}">` : ''}
+    ${hasDueColumns ? '<div class="section-title">الترخيص والصيانة</div><div id="eqDueBox"><div class="muted">جارِ التحميل...</div></div>' : ''}
     <div class="section-title">سجل النقل (الهوستري)</div>
     <div id="histBox" class="timeline"><div class="muted">جارِ التحميل...</div></div>
     ${can('reports') ? '<div class="section-title">سجل التعديلات والعمليات</div><div id="eqAuditBox" class="timeline"><div class="muted">جارِ التحميل...</div></div>' : ''}
@@ -935,6 +947,7 @@ async function openEquipmentDetail(code){
     </div>`;
   document.body.appendChild(modal);
   if(can('reports')) loadEquipmentAudit(e.code, modal);
+  if(hasDueColumns) loadEquipmentDue(e.code, modal);
   const {data, error} = await sb.from('transfers').select('*').eq('equipment_code', e.code).order('requested_at',{ascending:false});
   const histBox = modal.querySelector('#histBox');
   if(error || !data || !data.length){ histBox.innerHTML = '<div class="muted">لا يوجد سجل نقل سابق لهذه المعدة.</div>'; return; }
@@ -2031,6 +2044,25 @@ async function exportAuditExcel(){
     XLSX.writeFile(wb, 'سجل_العمليات_'+new Date().toISOString().slice(0,10)+'.xlsx');
   }catch(e){ alert('تعذر التصدير: '+(e.message||e)); }
 }
+async function loadEquipmentDue(code, modal){
+  const box = modal.querySelector('#eqDueBox'); if(!box) return;
+  const e = equipmentMap[code]; if(!e) return;
+  let logs = [], err = false;
+  try{
+    const {data, error} = await sb.from('maintenance_log').select('*').eq('equipment_code', code).order('done_at', {ascending:false}).limit(50);
+    if(error) throw error; logs = sortLogsDesc(data || []);
+  }catch(ex){ err = true; }
+  const ls = licenseState(e), ms = maintState(e, logs);
+  box.innerHTML = `
+    <div class="row"><div><b>الترخيص:</b> ${e.licenseEndDate ? isoToDMY(e.licenseEndDate)+' '+licenseBadge(ls) : '<span class="muted">غير مسجّل</span>'}</div>
+      <div><b>جدول الصيانة:</b> ${e.maintEveryDays||e.maintEveryMeter ? [e.maintEveryDays?'كل '+e.maintEveryDays+' يوم':'', e.maintEveryMeter?'كل '+Number(e.maintEveryMeter).toLocaleString()+' عداد':''].filter(Boolean).join(' / ') : '<span class="muted">غير مضبوط</span>'}</div></div>
+    ${ms.kind!=='none' ? `<div style="margin-top:6px;"><b>الاستحقاق التالي:</b> ${maintDueText(ms)} ${maintBadge(ms)}</div>` : ''}
+    <div class="row noprint" style="margin-top:8px;gap:8px;">
+      ${canRenewLicense(e) ? `<button class="small secondary" style="flex:0 0 auto;" onclick="openLicenseModal('${esc(code)}')">🪪 تسجيل تجديد ترخيص</button>` : ''}
+      ${canLogMaint(e) ? `<button class="small" style="flex:0 0 auto;" onclick="openMaintModal('${esc(code)}')">🛠️ تسجيل صيانة</button>` : ''}
+    </div>
+    ${err ? '<div class="muted">سجل الصيانة غير متاح بعد (شغّل migration_10).</div>' : (logs.length ? '<div class="timeline" style="margin-top:8px;">'+logs.slice(0,8).map(l=>`<div class="tl-item"><div>${esc(MAINT_KINDS[l.kind]||l.kind).split(' (')[0]} <span class="muted">${isoToDMY(l.done_at)}${l.meter!=null?' — عداد '+Number(l.meter).toLocaleString():''}</span></div><div class="muted">${esc(l.done_by||'')}${l.notes?' — '+esc(l.notes):''}</div></div>`).join('')+'</div>' : '<div class="muted" style="margin-top:6px;">لا توجد صيانة مسجّلة.</div>')}`;
+}
 async function loadEquipmentAudit(code, modal){
   const box = modal.querySelector('#eqAuditBox'); if(!box) return;
   try{
@@ -2038,6 +2070,333 @@ async function loadEquipmentAudit(code, modal){
     if(error) throw error;
     box.innerHTML = (data && data.length) ? data.map(r=>`<div class="tl-item"><div>${esc(ACTION_LABELS[r.action]||r.action)} <span class="muted">${fmtDateTime(r.at)}</span></div><div class="muted">${esc(r.actor)} — ${esc(r.summary)}</div></div>`).join('') : '<div class="muted">لا توجد عمليات مسجلة بعد.</div>';
   }catch(e){ box.innerHTML = '<div class="muted">سجل العمليات غير متاح بعد (شغّل migration_7_phase2.sql).</div>'; }
+}
+
+// ---------- الاستحقاقات: التراخيص والصيانة الدورية ----------
+function excelDateToISO(v){
+  if(typeof v==='number' && isFinite(v)){
+    if(v<30000 || v>80000) return '';
+    const d = new Date(Math.round((v-25569)*86400*1000));
+    return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0')+'-'+String(d.getUTCDate()).padStart(2,'0');
+  }
+  const s = String(v==null?'':v).trim();
+  let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s); if(m) return m[1]+'-'+m[2]+'-'+m[3];
+  m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  if(m){ const d=+m[1], mo=+m[2]; if(mo>=1 && mo<=12 && d>=1 && d<=31) return m[3]+'-'+String(mo).padStart(2,'0')+'-'+String(d).padStart(2,'0'); }
+  return '';
+}
+function daysUntil(iso){
+  if(!iso) return null;
+  const d = new Date(iso+'T00:00:00'), t = new Date(); t.setHours(0,0,0,0);
+  return Math.round((d-t)/86400000);
+}
+function addDaysISO(iso, n){
+  const d = new Date(iso+'T00:00:00'); d.setDate(d.getDate()+Number(n));
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function licenseState(e){
+  if(!e.licenseEndDate) return {kind:'none'};
+  const d = daysUntil(e.licenseEndDate);
+  return {kind: d<0 ? 'expired' : (d<=DUE_SOON_DAYS ? 'soon' : 'ok'), days:d};
+}
+function licenseCounts(list){
+  const c = {expired:0, soon:0, ok:0, total:0};
+  list.forEach(e=>{ const s = licenseState(e); if(s.kind!=='none'){ c[s.kind]++; c.total++; } });
+  return c;
+}
+function licenseBadge(s){
+  if(s.kind==='expired') return `<span class="badge b-repair">منتهي منذ ${Math.abs(s.days)} يوم</span>`;
+  if(s.kind==='soon') return `<span class="badge b-pending">ينتهي بعد ${s.days} يوم</span>`;
+  if(s.kind==='ok') return `<span class="badge b-approved">ساري (${s.days} يوم)</span>`;
+  return '<span class="muted">—</span>';
+}
+// سجل الصيانة: يُحمَّل عند الحاجة فقط (يوفّر استهلاك الخطة المجانية)
+let maintLogs = null, maintLogsAt = 0, maintLogsError = null;
+async function loadMaintLogs(force){
+  if(!force && maintLogs && Date.now()-maintLogsAt < 60000) return maintLogs;
+  try{
+    maintLogs = await fetchTable('maintenance_log', 'done_at', true);
+    maintLogsAt = Date.now(); maintLogsError = null;
+  }catch(e){ maintLogsError = String(e.message||e); if(!maintLogs) maintLogs = []; }
+  return maintLogs;
+}
+// الأحدث أولاً (لا نعتمد على ترتيب السيرفر): بتاريخ الصيانة ثم وقت التسجيل
+function sortLogsDesc(list){
+  return list.slice().sort((a,b)=>String(b.done_at||'').localeCompare(String(a.done_at||'')) || String(b.created_at||'').localeCompare(String(a.created_at||'')));
+}
+function maintLogsByCode(){
+  const by = {};
+  (maintLogs||[]).forEach(l=>{ (by[l.equipment_code] || (by[l.equipment_code]=[])).push(l); });
+  Object.keys(by).forEach(k=>{ by[k] = sortLogsDesc(by[k]); });
+  return by;
+}
+// حالة الصيانة الدورية للمعدة: none / never / ok / soon / overdue
+function maintState(e, logs){
+  if(!e.maintEveryDays && !e.maintEveryMeter) return {kind:'none'};
+  const periodic = (logs||[]).find(l=>l.kind==='periodic');
+  if(!periodic) return {kind:'never'};
+  const res = {last: periodic};
+  let overdue = false, soon = false;
+  if(e.maintEveryDays){
+    res.dueDate = addDaysISO(periodic.done_at, e.maintEveryDays);
+    res.daysLeft = daysUntil(res.dueDate);
+    if(res.daysLeft<0) overdue = true; else if(res.daysLeft<=MAINT_SOON_DAYS) soon = true;
+  }
+  if(e.maintEveryMeter && periodic.meter!=null){
+    const reading = (logs||[]).find(l=>l.meter!=null);
+    res.curMeter = Number(reading.meter); res.meterAsOf = reading.done_at;
+    res.dueMeter = Number(periodic.meter) + Number(e.maintEveryMeter);
+    res.meterLeft = res.dueMeter - res.curMeter;
+    if(res.meterLeft<=0) overdue = true; else if(res.meterLeft <= Number(e.maintEveryMeter)*0.1) soon = true;
+  }
+  res.kind = overdue ? 'overdue' : (soon ? 'soon' : 'ok');
+  return res;
+}
+function maintBadge(s){
+  if(s.kind==='overdue') return '<span class="badge b-repair">متأخرة</span>';
+  if(s.kind==='soon') return '<span class="badge b-pending">قريبة</span>';
+  if(s.kind==='ok') return '<span class="badge b-approved">سليمة</span>';
+  if(s.kind==='never') return '<span class="badge b-scrap">لم تُسجَّل أول صيانة</span>';
+  return '<span class="muted">بلا جدول</span>';
+}
+function maintDueText(s){
+  const parts = [];
+  if(s.dueDate) parts.push(isoToDMY(s.dueDate) + (s.daysLeft<0 ? ' (متأخرة '+Math.abs(s.daysLeft)+' يوم)' : ' (بعد '+s.daysLeft+' يوم)'));
+  if(s.dueMeter!=null) parts.push('عداد '+s.dueMeter.toLocaleString()+(s.meterLeft<=0 ? ' (تجاوزته '+Math.abs(s.meterLeft).toLocaleString()+')' : ' (متبقي '+s.meterLeft.toLocaleString()+')')+' — آخر قراءة '+isoToDMY(s.meterAsOf));
+  return parts.join(' | ') || '—';
+}
+function canRenewLicense(e){
+  if(!hasDueColumns || !currentUser) return false;
+  if(currentUser.role==='admin') return can('equipment');
+  return true;   // المشروع/الورشة يرون معداتهم فقط (scopedEquipment)
+}
+function canLogMaint(e){
+  if(!currentUser) return false;
+  if(currentUser.role==='admin') return true;
+  if(currentUser.role==='workshop') return e.locationType===locType(currentUser.name);
+  return e.project===currentUser.name;
+}
+
+let duesState = {tab:'license', filter:'attention', q:''};
+function renderDues(){
+  const canSched = can('equipment') && hasDueColumns;
+  let tool = '';
+  if(canSched){
+    const cats = {};
+    equipList().filter(isActiveEq).forEach(e=>{
+      if(!e.category) return;
+      const c = cats[e.category] || (cats[e.category] = {free:0});
+      if(!e.maintEveryDays && !e.maintEveryMeter) c.free++;
+    });
+    const opts = Object.entries(cats).filter(([k,v])=>v.free>0).map(([k,v])=>`<option value="${esc(k)}">${esc(k)} (${v.free} بلا جدول)</option>`).join('');
+    tool = `<div class="card noprint" data-form="1">
+      <h3>⚙️ ضبط جدول صيانة افتراضي لفئة كاملة</h3>
+      <p class="muted">يُطبَّق على معدات الفئة التي ليس لها جدول صيانة فقط (لا يغيّر جداول موجودة). اكتب مدة أو عداداً أو الاثنين.</p>
+      <div class="row"><div><label>الفئة</label><select id="schCat"><option value="">— اختر —</option>${opts}</select></div>
+        <div><label>صيانة كل (يوم)</label><input type="number" min="0" id="schDays" placeholder="مثال: 180"></div>
+        <div><label>أو كل (ساعات/كم)</label><input type="number" min="0" id="schMeter" placeholder="مثال: 250"></div></div>
+      <div style="margin-top:10px;"><button onclick="applyDefaultSchedule()">تطبيق</button></div></div>`;
+  }
+  return `
+  ${hasDueColumns ? '' : '<div class="card" style="border-color:var(--danger);">لتفعيل التراخيص والصيانة الدورية شغّل ملف <b>migration_10_maintenance_licenses.sql</b> في Supabase مرة واحدة.</div>'}
+  <div class="tabs2 noprint">
+    <button class="${duesState.tab==='license'?'active':''}" onclick="setDuesTab('license')">🪪 التراخيص</button>
+    <button class="${duesState.tab==='maint'?'active':''}" onclick="setDuesTab('maint')">🛠️ الصيانة الدورية</button>
+  </div>
+  <div id="duesCards"></div>
+  <div class="card noprint"><div class="row">
+    <input id="duesSearch" placeholder="بحث بالكود أو الاسم أو الموقع..." value="${esc(duesState.q)}" oninput="onDuesSearch(this.value)">
+    <select id="duesFilter" onchange="setDuesFilter(this.value)"><option value="attention">يحتاج انتباه فقط</option><option value="all">الكل</option></select>
+    <div style="flex:0 0 auto;display:flex;gap:8px;"><button class="secondary" onclick="exportDuesExcel()">📊 Excel</button>${can('reports')?'<button class="secondary" onclick="sendDuesDigest()">📧 إرسال الملخص للإدارة</button>':''}</div>
+  </div></div>
+  <div class="card" style="padding:0;"><div class="tablewrap"><table><thead id="duesHead"></thead><tbody id="duesBody"></tbody></table></div><div id="duesFoot" class="muted" style="padding:10px;"></div></div>
+  ${tool}`;
+}
+function setDuesTab(t){ duesState.tab = t; render(); if(t==='maint' && maintLogs===null) loadDues(); }
+function setDuesFilter(v){ duesState.filter = v; drawDues(); }
+function onDuesSearch(v){ duesState.q = v; drawDues(); }
+async function loadDues(){ await loadMaintLogs(true); drawDues(); }
+function duesRows(){
+  const eq = scopedEquipment().filter(isActiveEq);
+  const q = (duesState.q||'').trim().toLowerCase();
+  const match = e => !q || (e.code||'').toLowerCase().includes(q) || (e.name||'').toLowerCase().includes(q) || (e.project||'').toLowerCase().includes(q);
+  const by = maintLogsByCode();
+  const lic = eq.map(e=>({e, s:licenseState(e)})).filter(x=>x.s.kind!=='none');
+  const mnt = eq.map(e=>({e, s:maintState(e, by[e.code]||[])})).filter(x=>x.s.kind!=='none');
+  return {eq, lic, mnt, match};
+}
+function drawDues(){
+  const body = document.getElementById('duesBody'); if(!body) return;
+  const {lic, mnt, match} = duesRows();
+  const cnt = k => lic.filter(x=>x.s.kind===k).length;
+  const cntM = k => mnt.filter(x=>x.s.kind===k).length;
+  const cards = document.getElementById('duesCards');
+  const sel = document.getElementById('duesFilter'); if(sel) sel.value = duesState.filter;
+  const head = document.getElementById('duesHead'), foot = document.getElementById('duesFoot');
+  if(duesState.tab==='license'){
+    cards.innerHTML = `<div class="grid-stats" style="margin-bottom:12px;">
+      <div class="stat"><b style="color:var(--danger)">${cnt('expired')}</b><span>تراخيص منتهية</span></div>
+      <div class="stat"><b style="color:var(--pending)">${cnt('soon')}</b><span>تنتهي خلال ${DUE_SOON_DAYS} يوم</span></div>
+      <div class="stat"><b>${cnt('ok')}</b><span>سارية</span></div></div>`;
+    head.innerHTML = '<tr><th>الكود</th><th>الاسم</th><th>الموقع</th><th>انتهاء الترخيص</th><th>الحالة</th><th></th></tr>';
+    let rows = lic.filter(x=>match(x.e));
+    if(duesState.filter==='attention') rows = rows.filter(x=>x.s.kind!=='ok');
+    rows.sort((a,b)=>a.s.days-b.s.days);
+    body.innerHTML = rows.slice(0,400).map(({e,s})=>`<tr><td>${esc(e.code)}</td><td>${esc(e.name)}</td><td>${esc(e.project)}</td>
+      <td>${isoToDMY(e.licenseEndDate)}${e.licenseUpdatedBy?`<div class="muted">آخر تجديد: ${esc(e.licenseUpdatedBy)}</div>`:''}</td><td>${licenseBadge(s)}</td>
+      <td class="noprint">${canRenewLicense(e)?`<button class="small" onclick="openLicenseModal('${esc(e.code)}')">تسجيل تجديد</button>`:''}</td></tr>`).join('')
+      || '<tr><td colspan="6" class="empty">لا توجد تراخيص مطابقة</td></tr>';
+    foot.textContent = hasDueColumns ? 'المعدات التي ليس لها تاريخ ترخيص مسجَّل لا تظهر هنا. يُضاف التاريخ من زر "تعديل" للمعدة (للإدارة) أو بالاستيراد من Excel.' : '';
+  } else {
+    if(maintLogs===null){ cards.innerHTML=''; head.innerHTML=''; body.innerHTML='<tr><td class="empty">جارِ تحميل سجل الصيانة...</td></tr>'; return; }
+    if(maintLogsError){ cards.innerHTML=''; head.innerHTML=''; body.innerHTML='<tr><td class="empty" style="color:var(--danger)">تعذر تحميل سجل الصيانة. شغّل ملف migration_10_maintenance_licenses.sql في Supabase مرة واحدة.</td></tr>'; return; }
+    cards.innerHTML = `<div class="grid-stats" style="margin-bottom:12px;">
+      <div class="stat"><b style="color:var(--danger)">${cntM('overdue')}</b><span>صيانة متأخرة</span></div>
+      <div class="stat"><b style="color:var(--pending)">${cntM('soon')}</b><span>صيانة قريبة</span></div>
+      <div class="stat"><b>${cntM('ok')}</b><span>سليمة</span></div>
+      <div class="stat"><b>${cntM('never')}</b><span>تحتاج تسجيل أول صيانة</span></div></div>`;
+    head.innerHTML = '<tr><th>الكود</th><th>الاسم</th><th>الموقع</th><th>آخر صيانة دورية</th><th>الاستحقاق التالي</th><th>الحالة</th><th></th></tr>';
+    let rows = mnt.filter(x=>match(x.e));
+    if(duesState.filter==='attention') rows = rows.filter(x=>x.s.kind!=='ok');
+    const rank = {overdue:0, soon:1, never:2, ok:3};
+    rows.sort((a,b)=>(rank[a.s.kind]-rank[b.s.kind]) || ((a.s.daysLeft??9999)-(b.s.daysLeft??9999)));
+    body.innerHTML = rows.slice(0,400).map(({e,s})=>`<tr><td>${esc(e.code)}</td><td>${esc(e.name)}</td><td>${esc(e.project)}</td>
+      <td>${s.last? isoToDMY(s.last.done_at)+(s.last.meter!=null?'<div class="muted">عداد '+Number(s.last.meter).toLocaleString()+'</div>':'') : '—'}</td>
+      <td>${maintDueText(s)}</td><td>${maintBadge(s)}</td>
+      <td class="noprint">${canLogMaint(e)?`<button class="small" onclick="openMaintModal('${esc(e.code)}')">تسجيل صيانة</button>`:''}</td></tr>`).join('')
+      || '<tr><td colspan="7" class="empty">لا توجد معدات مطابقة. الصيانة تظهر للمعدات التي لها جدول صيانة (يضبطه مدير بصلاحية "معدات").</td></tr>';
+    foot.textContent = 'قراءة العداد تعتمد على آخر قراءة مسجّلة. سجّل صيانة أو "قراءة عداد" بانتظام ليكون التنبيه دقيقاً.';
+  }
+}
+
+// ----- تسجيل تجديد ترخيص -----
+function openLicenseModal(code){
+  const e = equipmentMap[code]; if(!e || !canRenewLicense(e)) return;
+  const modal = document.createElement('div'); modal.className = 'modal-bg';
+  modal.innerHTML = `<div class="modal"><button class="closebtn" onclick="this.closest('.modal-bg').remove()">✕</button>
+    <h2>🪪 تسجيل تجديد ترخيص</h2>
+    <div><b>${esc(e.name)}</b> (${esc(e.code)}) — ${esc(e.project)}</div>
+    <div class="muted">الانتهاء الحالي: ${e.licenseEndDate? isoToDMY(e.licenseEndDate) : '—'}</div>
+    <label>تاريخ انتهاء الترخيص الجديد <span class="req">*</span></label>${dateField('lcDate','')}
+    <div class="row" style="margin-top:12px;"><button onclick="saveLicense('${esc(code)}', this)">حفظ</button><button class="secondary" onclick="this.closest('.modal-bg').remove()">إلغاء</button></div>
+  </div>`;
+  document.body.appendChild(modal);
+}
+function saveLicense(code, btn){ return once('lic:'+code, ()=>saveLicenseImpl(code, btn)); }
+async function saveLicenseImpl(code, btn){
+  const e = equipmentMap[code]; if(!e) return;
+  if(!(await ensureAdminSession(currentUser.role==='admin' ? 'equipment' : undefined))) return;
+  const d = getDate('lcDate');
+  if(!d){ alert('اكتب التاريخ بالشكل: يوم/شهر/سنة مثال 25/09/2027'); return; }
+  if(daysUntil(d) < -3650){ alert('التاريخ قديم جداً، راجع التاريخ'); return; }
+  const {data, error} = await sb.from('equipment')
+    .update({license_end_date:d, license_updated_by:currentUser.name, license_updated_at:new Date().toISOString()})
+    .eq('code', code).select('code');
+  if(error || !data || !data.length){
+    alert('تعذر حفظ التجديد. تأكد من تشغيل ملف migration_10_maintenance_licenses.sql في Supabase مرة واحدة'+(error?': '+error.message:'')+'.');
+    return;
+  }
+  logAction('license.renew','equipment',code,'تجديد ترخيص '+e.name+' ('+code+') — الانتهاء الجديد '+isoToDMY(d),{from:e.licenseEndDate||null, to:d}, code);
+  btn.closest('.modal-bg').remove();
+  await fetchAll(); render();
+}
+
+// ----- تسجيل صيانة -----
+const MAINT_KINDS = {periodic:'صيانة دورية (تعيد جدولة الاستحقاق)', repair:'إصلاح', inspection:'فحص', meter:'قراءة عداد فقط', other:'أخرى'};
+function openMaintModal(code){
+  const e = equipmentMap[code]; if(!e) return;
+  const modal = document.createElement('div'); modal.className = 'modal-bg';
+  modal.innerHTML = `<div class="modal"><button class="closebtn" onclick="this.closest('.modal-bg').remove()">✕</button>
+    <h2>🛠️ تسجيل صيانة</h2>
+    <div><b>${esc(e.name)}</b> (${esc(e.code)}) — ${esc(e.project)}</div>
+    <label>تاريخ الصيانة <span class="req">*</span></label>${dateField('mtDate', localISODate(new Date().toISOString()))}
+    <label>النوع <span class="req">*</span></label>
+    <select id="mtKind">${Object.entries(MAINT_KINDS).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select>
+    <label>قراءة العداد (ساعات/كم)${e.maintEveryMeter?' <span class="req">*</span>':''}</label><input type="number" min="0" step="any" id="mtMeter">
+    <label>ملاحظات (ما تم: زيت، فلاتر، ...)</label><textarea id="mtNotes"></textarea>
+    <div class="row" style="margin-top:12px;"><button onclick="saveMaint('${esc(code)}', this)">حفظ</button><button class="secondary" onclick="this.closest('.modal-bg').remove()">إلغاء</button></div>
+  </div>`;
+  document.body.appendChild(modal);
+}
+function saveMaint(code, btn){ return once('mt:'+code, ()=>saveMaintImpl(code, btn)); }
+async function saveMaintImpl(code, btn){
+  const e = equipmentMap[code]; if(!e) return;
+  const d = getDate('mtDate');
+  const kind = document.getElementById('mtKind').value;
+  const meterTxt = document.getElementById('mtMeter').value.trim();
+  const notes = document.getElementById('mtNotes').value.trim();
+  if(!d){ alert('اكتب تاريخ الصيانة بالشكل: يوم/شهر/سنة'); return; }
+  if(daysUntil(d) > 1){ alert('تاريخ الصيانة لا يمكن أن يكون في المستقبل'); return; }
+  const meter = meterTxt==='' ? null : Number(meterTxt);
+  if(meter!==null && (!isFinite(meter) || meter<0)){ alert('قراءة العداد غير صحيحة'); return; }
+  if((kind==='periodic' || kind==='meter') && e.maintEveryMeter && meter===null){ alert('هذه المعدة لها جدول صيانة بالعداد: اكتب قراءة العداد.'); return; }
+  if(kind==='meter' && meter===null){ alert('اكتب قراءة العداد'); return; }
+  btn.disabled = true;
+  const {error} = await sb.from('maintenance_log').insert({equipment_code:code, done_at:d, kind, meter, notes:notes||null, done_by:currentUser.name});
+  if(error){ btn.disabled=false; alert('تعذر حفظ الصيانة: '+error.message+'\nتأكد من تشغيل ملف migration_10_maintenance_licenses.sql في Supabase مرة واحدة.'); return; }
+  logAction('maintenance.add','equipment',code,'تسجيل '+MAINT_KINDS[kind].split(' (')[0]+' للمعدة '+e.name+' ('+code+')'+(meter!==null?' — عداد '+meter:''),{kind, meter, date:d}, code);
+  maintLogs = null;
+  btn.closest('.modal-bg').remove();
+  await loadMaintLogs(true); render();
+}
+
+// ----- جدول افتراضي لفئة -----
+async function applyDefaultSchedule(){
+  return once('sched', async ()=>{
+    if(!(await ensureAdminSession('equipment'))) return;
+    const cat = document.getElementById('schCat').value;
+    const days = parseInt(document.getElementById('schDays').value, 10) || 0;
+    const meter = parseFloat(document.getElementById('schMeter').value) || 0;
+    if(!cat){ alert('اختر الفئة'); return; }
+    if(days<=0 && meter<=0){ alert('اكتب مدة بالأيام أو عداداً (أو الاثنين)'); return; }
+    if(!confirm('سيُطبَّق الجدول على معدات هذه الفئة التي ليس لها جدول. متابعة؟')) return;
+    const {data, error} = await sb.from('equipment').update({maint_every_days: days>0?days:null, maint_every_meter: meter>0?meter:null})
+      .eq('category', cat).is('maint_every_days', null).is('maint_every_meter', null).select('code');
+    if(error){ alert('تعذر التطبيق: '+error.message); return; }
+    logAction('maintenance.schedule','equipment',null,'ضبط جدول صيانة للفئة «'+cat+'»: '+(days>0?'كل '+days+' يوم':'')+(days>0&&meter>0?' / ':'')+(meter>0?'كل '+meter+' عداد':'')+' — '+(data||[]).length+' معدة',{cat, days, meter, count:(data||[]).length}, null);
+    alert('تم تطبيق الجدول على '+(data||[]).length+' معدة.');
+    await fetchAll(); render();
+  });
+}
+
+// ----- تصدير وملخص بالإيميل -----
+function exportDuesExcel(){
+  const {lic, mnt} = duesRows();
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lic.sort((a,b)=>a.s.days-b.s.days).map(({e,s})=>({'الكود':e.code,'الاسم':e.name,'الموقع':e.project,'انتهاء الترخيص':isoToDMY(e.licenseEndDate),'الحالة':s.kind==='expired'?'منتهي منذ '+Math.abs(s.days)+' يوم':(s.kind==='soon'?'ينتهي بعد '+s.days+' يوم':'ساري')}))), 'التراخيص');
+  if(maintLogs) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(mnt.map(({e,s})=>({'الكود':e.code,'الاسم':e.name,'الموقع':e.project,'آخر صيانة دورية':s.last?isoToDMY(s.last.done_at):'','الاستحقاق التالي':maintDueText(s),'الحالة':({overdue:'متأخرة',soon:'قريبة',ok:'سليمة',never:'لم تُسجَّل أول صيانة'})[s.kind]||''}))), 'الصيانة الدورية');
+  XLSX.writeFile(wb, 'الاستحقاقات_'+new Date().toISOString().slice(0,10)+'.xlsx');
+}
+function adminEmailList(){
+  const rx = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  return (ADMIN_NOTIFY_EMAILS||[]).map(e=>(e||'').trim()).filter(e=>e && rx.test(e) && !e.endsWith('.local') && !e.endsWith('@example.com'));
+}
+async function sendDuesDigest(){
+  return once('digest', async ()=>{
+    if(!can('reports')) return;
+    if(!isEmailConfigured()){ alert('الإيميل غير مضبوط في ملف config.js'); return; }
+    const n = adminEmailList().length;
+    if(!n){ alert('لا توجد إيميلات إدارة صالحة في config.js'); return; }
+    if(!confirm('سيُرسَل ملخص الاستحقاقات إلى '+n+' إيميل. كل إيميل يُحسب من حدّك الشهري ('+EMAIL_MONTHLY_LIMIT+' رسالة). متابعة؟')) return;
+    await loadMaintLogs(true);
+    const eq = equipList().filter(isActiveEq);
+    const lic = eq.map(e=>({e, s:licenseState(e)})).filter(x=>x.s.kind==='expired' || x.s.kind==='soon');
+    const expired = lic.filter(x=>x.s.kind==='expired').sort((a,b)=>b.s.days-a.s.days);
+    const soon = lic.filter(x=>x.s.kind==='soon').sort((a,b)=>a.s.days-b.s.days);
+    const by = maintLogsByCode();
+    const mnt = eq.map(e=>({e, s:maintState(e, by[e.code]||[])})).filter(x=>x.s.kind==='overdue' || x.s.kind==='soon');
+    const line = ({e,s})=>'• '+e.code+' — '+e.name+' ('+e.project+'): '+isoToDMY(e.licenseEndDate)+(s.kind==='expired'?' (منتهٍ منذ '+Math.abs(s.days)+' يوم)':' (بعد '+s.days+' يوم)');
+    const mline = ({e,s})=>'• '+e.code+' — '+e.name+' ('+e.project+'): '+maintDueText(s);
+    const msg = 'ملخص الاستحقاقات بتاريخ '+isoToDMY(localISODate(new Date().toISOString()))+'\n\n'
+      +'تراخيص منتهية: '+expired.length+' | تنتهي خلال '+DUE_SOON_DAYS+' يوم: '+soon.length+' | صيانة متأخرة أو قريبة: '+mnt.length+'\n\n'
+      +(soon.length?'تراخيص تنتهي قريباً:\n'+soon.slice(0,25).map(line).join('\n')+(soon.length>25?'\n... و'+(soon.length-25)+' أخرى':'')+'\n\n':'')
+      +(expired.length?'تراخيص منتهية (الأحدث انتهاءً أولاً):\n'+expired.slice(0,25).map(line).join('\n')+(expired.length>25?'\n... و'+(expired.length-25)+' أخرى':'')+'\n\n':'')
+      +(mnt.length?'صيانة تحتاج انتباه:\n'+mnt.slice(0,25).map(mline).join('\n')+(mnt.length>25?'\n... و'+(mnt.length-25)+' أخرى':'')+'\n\n':'')
+      +'التفاصيل الكاملة في تبويب "الاستحقاقات" بالنظام.';
+    sendAdminEmail('ملخص الاستحقاقات: '+expired.length+' ترخيص منتهٍ، '+soon.length+' قريب، '+mnt.length+' صيانة', msg);
+    logAction('dues.digest','report',null,'إرسال ملخص الاستحقاقات بالإيميل إلى '+n+' عنوان',{expired:expired.length, soon:soon.length, maint:mnt.length}, null);
+    alert('تم إرسال الملخص (يصل خلال دقيقة تقريباً).');
+  });
 }
 
 // ---------- مستخدمو الإدارة وحسابي ----------
@@ -2153,9 +2512,10 @@ async function downloadBackup(kind){
       fetchTable('transfers','requested_at',true),
       fetchTable('projects','name')
     ]);
+    let ml = []; try{ ml = await fetchTable('maintenance_log','done_at',true); }catch(e){}
     const stamp = new Date().toISOString().slice(0,10);
     if(kind==='json'){
-      const blob = new Blob([JSON.stringify({exported_at:new Date().toISOString(), equipment:eq, transfers:tr, projects:pr}, null, 1)], {type:'application/json'});
+      const blob = new Blob([JSON.stringify({exported_at:new Date().toISOString(), equipment:eq, transfers:tr, projects:pr, maintenance_log:ml}, null, 1)], {type:'application/json'});
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob); a.download = 'نسخة_احتياطية_'+stamp+'.json';
       document.body.appendChild(a); a.click(); a.remove();
@@ -2166,6 +2526,7 @@ async function downloadBackup(kind){
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(flat(eq)), 'equipment');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(flat(tr)), 'transfers');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(flat(pr)), 'projects');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(flat(ml)), 'maintenance_log');
       XLSX.writeFile(wb, 'نسخة_احتياطية_'+stamp+'.xlsx');
     }
     localStorage.setItem('eq_last_backup', new Date().toISOString());
@@ -2209,6 +2570,8 @@ function handleImportFile(){
         chassis: col('Chaiss No.'), eng: col('Eng No.'), driver: col('Driver Name')
       };
       const g = (row, key)=> idx[key]>-1 ? String(row[idx[key]]||'').trim() : '';
+      const licCol = col('Lincense End Date');
+      const rawRows = licCol>-1 ? XLSX.utils.sheet_to_json(ws, {header:1, raw:true, defval:''}) : [];
       const out = [];
       for(let r=hIdx+1; r<rows.length; r++){
         const row = rows[r]; if(!row) continue;
@@ -2218,16 +2581,24 @@ function handleImportFile(){
           code: code || ('NOCODE-'+r), name, brand:g(row,'brand'), model:g(row,'model'),
           category:g(row,'category'), year:g(row,'year'), license:g(row,'license'),
           project:g(row,'project') || 'غير محدد', status:g(row,'status') || 'Working',
-          chassis:g(row,'chassis'), eng:g(row,'eng'), driver:g(row,'driver')
+          chassis:g(row,'chassis'), eng:g(row,'eng'), driver:g(row,'driver'),
+          licenseEnd: licCol>-1 && rawRows[r] ? excelDateToISO(rawRows[r][licCol]) : ''
         });
       }
       pendingImportRows = out;
+      const licNew = hasDueColumns ? out.filter(x=>x.licenseEnd && !(equipmentMap[x.code] && equipmentMap[x.code].licenseEndDate)) : [];
+      const licSkip = hasDueColumns ? out.filter(x=>x.licenseEnd).length - licNew.length : 0;
       const newProjects = Array.from(new Set(out.map(r=>r.project))).filter(p=>p && !allLoginLocations().includes(p) && locType(p)==='project');
       prevBox.innerHTML = `
         <div class="card" style="background:var(--surface-2);margin-top:10px;">
           <div><b>${out.length}</b> معدة تم العثور عليها في الملف وجاهزة للاستيراد.</div>
+          ${hasDueColumns && licCol>-1 ? `<div class="muted" style="margin-top:6px;">تواريخ انتهاء الترخيص: سيتم تسجيل <b>${licNew.length}</b> تاريخ${licSkip? ' (وتخطّي '+licSkip+' لأن لها تاريخاً محدّثاً في النظام)' : ''}. لا يُستبدل أي تاريخ موجود في النظام.</div>` : ''}
           ${newProjects.length? `<div class="muted" style="margin-top:6px;">مشاريع جديدة سيتم إضافتها تلقائياً: ${newProjects.map(esc).join('، ')}</div>` : ''}
-          <div style="margin-top:10px;"><button onclick="confirmImport()">✅ تأكيد الاستيراد الآن</button></div>
+          <div class="hint" style="margin-top:8px;color:var(--danger);">⚠️ "الاستيراد الكامل" يعيد كتابة بيانات المعدات (الموقع والحالة وغيرها) بما في الملف، فقد يرجّع معدات نُقلت إلى أماكنها القديمة. استخدمه فقط لإضافة معدات جديدة أو عند الحاجة لتصحيح شامل.</div>
+          <div class="row" style="margin-top:10px;gap:8px;">
+            ${hasDueColumns && licNew.length ? `<button style="flex:0 0 auto;" onclick="confirmLicenseOnlyImport()">🪪 استيراد تواريخ التراخيص فقط (آمن: لا يغيّر أي بيانات أخرى)</button>` : ''}
+            <button class="secondary" style="flex:0 0 auto;" onclick="confirmImport()">استيراد كامل (يعيد كتابة بيانات المعدات)</button>
+          </div>
         </div>`;
     }catch(err){
       console.error(err);
@@ -2235,6 +2606,33 @@ function handleImportFile(){
     }
   };
   reader.readAsArrayBuffer(file);
+}
+async function confirmLicenseOnlyImport(){
+  return once('licimport', async ()=>{
+    if(!(await ensureAdminSession('equipment'))) return;
+    if(!pendingImportRows || !pendingImportRows.length){ alert('لا توجد بيانات جاهزة للاستيراد'); return; }
+    // فقط معدات موجودة بالنظام وليس لها تاريخ ترخيص، وفقط عمودا الترخيص (لا يُنشأ ولا يُعدَّل أي شيء آخر)
+    const licRows = pendingImportRows.filter(x=>x.licenseEnd && equipmentMap[x.code] && !equipmentMap[x.code].licenseEndDate)
+      .map(x=>({code:x.code, license_end_date:x.licenseEnd, license_updated_by:'استيراد Excel', license_updated_at:new Date().toISOString()}));
+    const prevBox = document.getElementById('importPreview');
+    if(!licRows.length){ alert('لا توجد تواريخ تراخيص جديدة لتسجيلها.'); return; }
+    if(!confirm('سيتم تسجيل '+licRows.length+' تاريخ ترخيص فقط، دون تغيير أي بيانات أخرى. متابعة؟')) return;
+    prevBox.innerHTML = '<div class="muted" style="margin-top:10px;">جارِ تسجيل التواريخ...</div>';
+    try{
+      for(let i=0;i<licRows.length;i+=200){
+        const {error} = await sb.from('equipment').upsert(licRows.slice(i,i+200), {onConflict:'code'});
+        if(error) throw error;
+      }
+      logAction('equipment.import','equipment',null,'استيراد تواريخ التراخيص فقط من Excel: '+licRows.length+' معدة',{licenses:licRows.length},null);
+      pendingImportRows = null;
+      await fetchAll();
+      prevBox.innerHTML = '<div class="muted" style="color:var(--ok);margin-top:10px;">✅ تم تسجيل '+licRows.length+' تاريخ ترخيص. راجعها في تبويب "الاستحقاقات".</div>';
+      render();
+    }catch(err){
+      console.error(err);
+      prevBox.innerHTML = '<div class="muted" style="color:var(--danger);margin-top:10px;">تعذر التسجيل: '+esc(err.message||String(err))+'</div>';
+    }
+  });
 }
 async function confirmImport(){
   if(!(await ensureAdminSession('equipment'))) return;
@@ -2256,7 +2654,17 @@ async function confirmImport(){
     if(newProjects.length){
       await sb.from('projects').upsert(newProjects.map(name=>({name})), {onConflict:'name'});
     }
-    logAction('equipment.import','equipment',null,'استيراد معدات من ملف Excel: '+pendingImportRows.length+' صف',{count:pendingImportRows.length},null);
+    let licApplied = 0;
+    if(hasDueColumns){
+      const licRows = pendingImportRows.filter(x=>x.licenseEnd && !(equipmentMap[x.code] && equipmentMap[x.code].licenseEndDate))
+        .map(x=>({code:x.code, license_end_date:x.licenseEnd, license_updated_by:'استيراد Excel', license_updated_at:new Date().toISOString()}));
+      for(let i=0;i<licRows.length;i+=200){
+        const {error:le} = await sb.from('equipment').upsert(licRows.slice(i,i+200), {onConflict:'code'});
+        if(le) throw le;
+      }
+      licApplied = licRows.length;
+    }
+    logAction('equipment.import','equipment',null,'استيراد معدات من ملف Excel: '+pendingImportRows.length+' صف'+(licApplied?' — '+licApplied+' تاريخ ترخيص':''),{count:pendingImportRows.length, licenses:licApplied},null);
     pendingImportRows = null;
     await fetchAll();
     prevBox.innerHTML = '<div class="muted" style="color:var(--ok);margin-top:10px;">✅ تم الاستيراد بنجاح.</div>';
@@ -2321,6 +2729,12 @@ function openEditEquipment(code){
       <div><label>رقم الموتور</label><input id="editEng" value="${esc(e.eng||'')}"></div>
     </div>
     <label>اسم السائق</label><input id="editDriver" value="${esc(e.driver||'')}">
+    ${hasDueColumns ? `<div class="section-title">الترخيص والصيانة الدورية</div>
+    <div class="two-col">
+      <div><label>تاريخ انتهاء الترخيص</label>${dateField('editLic', e.licenseEndDate)}</div>
+      <div><label>صيانة دورية كل (يوم)</label><input type="number" min="0" id="editMaintDays" value="${esc(e.maintEveryDays||'')}"></div>
+    </div>
+    <label>أو كل (ساعات/كم عداد)</label><input type="number" min="0" step="any" id="editMaintMeter" value="${esc(e.maintEveryMeter||'')}">` : ''}
     <p class="hint">تغيير الموقع هنا مباشر (بدون طلب نقل رسمي) ويُستخدم لتصحيح الأخطاء فقط، وليس بديلاً عن نظام طلبات النقل.</p>
     <div class="row" style="margin-top:12px;">
       <button onclick="saveEditEquipment('${esc(code)}', this)">حفظ التعديلات</button>
@@ -2343,8 +2757,20 @@ async function saveEditEquipment(code, btn){
     eng: document.getElementById('editEng').value.trim(),
     driver: document.getElementById('editDriver').value.trim()
   };
-  const before = equipmentMap[code] || {};
+  const before = Object.assign({}, equipmentMap[code] || {});
   const labels = {name:'الاسم', brand:'الماركة', model:'الموديل', year:'سنة الصنع', project:'الموقع', status:'الحالة', chassis:'الشاسيه', eng:'الموتور', driver:'السائق'};
+  if(hasDueColumns && document.getElementById('editLic')){
+    const lic = getDate('editLic');
+    if(lic===null){ alert('تاريخ انتهاء الترخيص غير صحيح. اكتبه بالشكل: يوم/شهر/سنة'); return; }
+    const days = parseInt(document.getElementById('editMaintDays').value, 10) || 0;
+    const meter = parseFloat(document.getElementById('editMaintMeter').value) || 0;
+    patch.license_end_date = lic || null;
+    patch.maint_every_days = days>0 ? days : null;
+    patch.maint_every_meter = meter>0 ? meter : null;
+    if((lic||'') !== (before.licenseEndDate||'')){ patch.license_updated_by = currentUser.name; patch.license_updated_at = new Date().toISOString(); }
+    before.license_end_date = before.licenseEndDate||''; before.maint_every_days = before.maintEveryDays||''; before.maint_every_meter = before.maintEveryMeter||'';
+    Object.assign(labels, {license_end_date:'انتهاء الترخيص', maint_every_days:'صيانة كل (يوم)', maint_every_meter:'صيانة كل (عداد)'});
+  }
   const changes = Object.keys(labels).filter(k=>String(before[k]||'') !== String(patch[k]||'')).map(k=>({field:labels[k], from:before[k]||'', to:patch[k]||''}));
   const {data:upd, error} = await sb.from('equipment').update(patch).eq('code', code).select('code');
   if(error){ alert('حدث خطأ: '+error.message); return; }
@@ -2402,6 +2828,7 @@ function attachHandlers(){
   if(document.getElementById('emailUsage')) loadEmailUsage();
   if(document.getElementById('auditTbody')) drawAuditRows();
   if(document.getElementById('adminUsersBox')) drawAdminUsers();
+  if(document.getElementById('duesBody')) drawDues();
   if(document.getElementById('wsEqBody')) fillWorkshopEq();
   document.querySelectorAll('select.searchable').forEach(enhanceSearchable);
   if(currentTab==='reports'){ setTimeout(initReportCharts, 0); } else { destroyCharts(); }
@@ -2557,6 +2984,17 @@ window.loadAuditLog = loadAuditLog;
 window.showAuditDetails = showAuditDetails;
 window.exportAuditExcel = exportAuditExcel;
 window.render = render;
+window.confirmLicenseOnlyImport = confirmLicenseOnlyImport;
+window.setDuesTab = setDuesTab;
+window.setDuesFilter = setDuesFilter;
+window.onDuesSearch = onDuesSearch;
+window.openLicenseModal = openLicenseModal;
+window.saveLicense = saveLicense;
+window.openMaintModal = openMaintModal;
+window.saveMaint = saveMaint;
+window.applyDefaultSchedule = applyDefaultSchedule;
+window.exportDuesExcel = exportDuesExcel;
+window.sendDuesDigest = sendDuesDigest;
 window.saveAdminUser = saveAdminUser;
 window.addAdminUser = addAdminUser;
 window.changeMyPassword = changeMyPassword;
