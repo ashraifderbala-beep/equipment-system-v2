@@ -250,6 +250,8 @@ document.addEventListener('input', function(e){
 let currentUser = JSON.parse(localStorage.getItem('eq_user')||'null');
 let loggingOut = false, loginNotice = '';
 let equipmentMap = {};
+let hasReturnTo = false;     // هل تم تشغيل migration_11 (وجهة إعادة المعدة بعد الإصلاح)؟
+let prefillEquip = '';       // معدة مختارة مسبقاً في نموذج النقل (من جدول الورشة)
 let hasDueColumns = false;   // هل تم تشغيل migration_10 (أعمدة التراخيص والصيانة)؟
 let transfersMap = {};
 let currentTab = 'dashboard';
@@ -297,6 +299,7 @@ async function fetchAll(){
     ]);
     if(prRes.error) console.warn('projects table not found yet - run migration_2 sql', prRes.error);
     if(eqRows.length) hasDueColumns = ('license_end_date' in eqRows[0]);
+    if(trRows.length) hasReturnTo = ('return_to' in trRows[0]);
     const eqMap = {}; eqRows.forEach(r=>{ eqMap[r.code] = eqFromRow(r); });
     const trMap = {}; trRows.forEach(r=>{ trMap[r.id] = trFromRow(r); });
     equipmentMap = eqMap; transfersMap = trMap;
@@ -325,7 +328,7 @@ function trFromRow(r){
     entryDate:r.entry_date, exitDate:r.exit_date, workDone:r.work_done, workShouldBeDone:r.work_should_be_done,
     technicalNotes:r.technical_notes, invoices:r.invoices||[], labor:r.labor||[], parts:r.parts||[],
     reportLocked:r.report_locked||false, lockedBy:r.locked_by, lockedAt:r.locked_at,
-    serial:r.serial, receivedAt:r.received_at, receivedBy:r.received_by, receiptCondition:r.receipt_condition, receiptNotes:r.receipt_notes, receiptPhotoUrl:r.receipt_photo_url};
+    returnTo:r.return_to||null, serial:r.serial, receivedAt:r.received_at, receivedBy:r.received_by, receiptCondition:r.receipt_condition, receiptNotes:r.receipt_notes, receiptPhotoUrl:r.receipt_photo_url};
 }
 async function ensureSeed(){
   const {count, error} = await sb.from('equipment').select('*', {count:'exact', head:true});
@@ -495,14 +498,19 @@ function detectTransferNotifications(oldMap, newMap){
     if((t.status==='approved' || t.status==='in_workshop') && isMe(t.toLocation)){
       addNotification(`✅ تمت الموافقة على استلام معدة: ${t.equipmentName}`+((t.transferType==='permanent'||t.transferType==='mission')?' — افتح "طلباتي" لتأكيد الاستلام':''), 'transfers');
     }
-    if(t.status==='rejected' && isMe(t.fromLocation)){
+    if(t.status==='approved' && t.requestedBy===currentUser.name && !isMe(t.toLocation)){
+      addNotification(`✅ تمت الموافقة على نقل المعدة ${t.equipmentName} إلى ${t.toLocation}`, 'transfers');
+    }
+    if(t.status==='rejected' && (isMe(t.fromLocation) || t.requestedBy===currentUser.name)){
       addNotification(`❌ تم رفض طلب نقل: ${t.equipmentName}`, 'transfers');
     }
     if(t.status==='ready_return' && currentUser.role==='admin'){
       addNotification(`🔧 طلب إعادة معدة من الورشة بانتظار الموافقة: ${t.equipmentName}`, 'approvals');
     }
-    if(t.status==='completed' && isMe(t.fromLocation)){
-      addNotification(`🔄 عادت معدتك من الورشة: ${t.equipmentName}`, 'transfers');
+    if(t.status==='completed'){
+      const dest = t.returnTo || t.fromLocation;
+      if(isMe(dest)) addNotification(`🔄 ${t.returnTo ? 'وصلتك معدة بعد الإصلاح' : 'عادت معدتك من الورشة'}: ${t.equipmentName}`, 'transfers');
+      else if(t.returnTo && isMe(t.fromLocation)) addNotification(`ℹ️ معدتك ${t.equipmentName} أُرسلت بعد الإصلاح إلى ${t.returnTo}`, 'transfers');
     }
   });
 }
@@ -732,7 +740,7 @@ function render(){
   formDirty = false; pendingRender = false; hideRefreshBanner();
   const role = currentUser.role;
   const tabs = [['dashboard','لوحة القيادة'],['equipment','المعدات'],['dues','الاستحقاقات']];
-  if(role==='project' || role==='admin') tabs.push(['newtransfer','طلب نقل جديد']);
+  if(role==='project' || role==='admin' || role==='workshop') tabs.push(['newtransfer','طلب نقل جديد']);
   tabs.push(['transfers', role==='admin' ? 'كل طلبات النقل' : 'طلباتي']);
   if(role==='admin' && can('approve')) tabs.push(['approvals','الموافقات']);
   if(role==='workshop') tabs.push(['workshop', 'ورشتي: '+currentUser.name]);
@@ -794,9 +802,16 @@ function scopedEquipment(){
   if(currentUser.role==='workshop') return eq.filter(e=>e.locationType===locType(currentUser.name));
   return eq.filter(e=>e.project===currentUser.name);
 }
+function isMyTransfer(t){
+  if(!currentUser) return false;
+  const me = currentUser.name;
+  if(t.fromLocation===me || t.toLocation===me || t.requestedBy===me || t.returnTo===me) return true;
+  if(currentUser.role==='workshop'){ const ty = locType(me); return t.fromLocationType===ty || t.toLocationType===ty; }
+  return false;
+}
 function scopedTransfers(){
   const tr = transferList();
-  return currentUser.role==='admin' ? tr : tr.filter(t=>t.fromLocation===currentUser.name || t.toLocation===currentUser.name);
+  return currentUser.role==='admin' ? tr : tr.filter(isMyTransfer);
 }
 function renderDashboard(){
   const role = currentUser.role, me = currentUser.name;
@@ -818,6 +833,7 @@ function renderDashboard(){
       [tr.filter(t=>t.toLocation===me && t.status==='in_workshop').length,'معدات داخل الورشة حالياً'],
       [tr.filter(t=>t.toLocation===me && t.status==='ready_return').length,'بانتظار اعتماد الإدارة للعودة'],
       [tr.filter(t=>t.toLocation===me && t.status==='completed').length,'إصلاحات مكتملة'],
+      [tr.filter(t=>t.requestedBy===me && t.status==='pending').length,'طلبات نقل قيد الموافقة'],
       [tr.length,'إجمالي عمليات النقل']
     ];
   } else {
@@ -972,14 +988,21 @@ function printReport(){
 
 // ---------- NEW TRANSFER ----------
 function renderNewTransfer(){
-  const myEquipment = (currentUser.role==='admin' ? equipList() : equipList().filter(e=>e.project===currentUser.name)).filter(isActiveEq);
+  const myEquipment = scopedEquipment().filter(isActiveEq);
+  const trAll = transferList();
+  const openRepair = new Set(trAll.filter(t=>t.transferType==='repair' && ['in_workshop','ready_return'].includes(t.status)).map(t=>t.equipmentCode));
+  const pendingSet = new Set(trAll.filter(t=>t.status==='pending').map(t=>t.equipmentCode));
+  if(currentUser.role==='workshop'){ const rank = {ready:0, unset:1, repair:2}; myEquipment.sort((a,b)=>rank[workshopStateOf(a.status)]-rank[workshopStateOf(b.status)]); }
+  const wsLabel = {ready:' — جاهزة للتوزيع', repair:' — تحت الإصلاح', unset:''};
+  const pre = prefillEquip; prefillEquip = '';
   return `
   <div class="card" data-form="1">
     <h3>طلب نقل معدة جديد</h3>
+    ${currentUser.role==='workshop' ? '<div class="hint" style="margin-bottom:8px;">من هنا تنقل معدات ورشتك إلى المشاريع. المعدة التي لها ملف إصلاح مفتوح تُرسَل من تبويب "ورشتي" بزر "إنهاء الإصلاح وطلب إعادة المعدة" مع اختيار وجهة الإعادة.</div>' : ''}
     <label>المعدة <span class="req">*</span></label>
     <select id="ntEquip" class="searchable">
       <option value="">-- اختر المعدة --</option>
-      ${myEquipment.map(e=>`<option value="${esc(e.code)}">${esc(e.code)} - ${esc(e.name)} (${esc(e.project)})</option>`).join('')}
+      ${myEquipment.map(e=>{ const blocked = openRepair.has(e.code) ? ' — له ملف إصلاح مفتوح' : (pendingSet.has(e.code) ? ' — عليه طلب معلّق' : ''); return `<option value="${esc(e.code)}"${blocked?' disabled':''}${e.code===pre?' selected':''}>${esc(e.code)} - ${esc(e.name)} (${esc(e.project)})${blocked || (currentUser.role==='workshop' ? wsLabel[workshopStateOf(e.status)] : '')}</option>`; }).join('')}
     </select>
     <label>نوع النقل <span class="req">*</span></label>
     <select id="ntType">
@@ -1036,7 +1059,7 @@ function renderDestOptions(type){
 // ---------- TRANSFERS LIST ----------
 function renderTransfersList(){
   let list = transferList();
-  if(currentUser.role!=='admin') list = list.filter(t=>t.fromLocation===currentUser.name || t.toLocation===currentUser.name);
+  if(currentUser.role!=='admin') list = list.filter(isMyTransfer);
   return `
   <div class="tabs2 noprint" id="trFilterTabs">
     ${['all','pending','approved','in_workshop','ready_return','rejected','completed'].map(s=>`<button data-f="${s}" class="${s==='all'?'active':''}">${trFilterLabel(s)}</button>`).join('')}
@@ -1125,7 +1148,7 @@ function openTransferFromHash(){
   try{ history.replaceState(null, '', location.pathname + location.search); }catch(e){}
   const t = transfersMap[m[1]]; if(!t) return;
   const me = currentUser.name;
-  if(currentUser.role==='admin' || t.fromLocation===me || t.toLocation===me) openTransferDetail(t.id);
+  if(currentUser.role==='admin' || isMyTransfer(t)) openTransferDetail(t.id);
 }
 function openTransferSlip(id){
   const t = transfersMap[id]; if(!t) return;
@@ -1220,7 +1243,7 @@ function renderApprovals(){
         ${transferStatusBadge(t)}
       </div>
       <div class="muted">من: ${esc(t.fromLocation)} ← إلى: ${esc(t.toLocation)} | طلب بواسطة: ${esc(t.requestedBy)} | ${fmtDateTime(t.requestedAt)}</div>
-      ${t.status==='ready_return' ? '<div class="muted">طلب إعادة المعدة من الورشة بعد انتهاء الإصلاح</div>' : ''}
+      ${t.status==='ready_return' ? `<div class="muted">طلب إعادة المعدة من الورشة بعد انتهاء الإصلاح — ستعود إلى: <b>${esc(t.returnTo||t.fromLocation)}</b>${t.returnTo?' (غير المشروع الأصلي: '+esc(t.fromLocation)+')':''}</div>` : ''}
       <button class="small secondary" onclick="openTransferDetail('${t.id}')">عرض التفاصيل الكاملة</button>
       <div class="row" style="margin-top:10px;">
         <textarea id="notes_${t.id}" placeholder="ملاحظات الإدارة (اختياري للموافقة، إلزامي للرفض)"></textarea>
@@ -1266,13 +1289,13 @@ async function decideTransferImpl(id, approve){
     await fetchAll(); render(); return;
   }
   const isReturn = t.status==='ready_return';
-  const destLocation = isReturn ? t.fromLocation : t.toLocation;
-  const destType = isReturn ? t.fromLocationType : t.toLocationType;
+  const destLocation = isReturn ? (t.returnTo || t.fromLocation) : t.toLocation;
+  const destType = isReturn ? (t.returnTo ? 'project' : t.fromLocationType) : t.toLocationType;
   const eqData = equipmentMap[t.equipmentCode] || {};
   let newStatus = eqData.status;
   if(isReturn) newStatus = 'Working';
   else if(t.transferType==='repair') newStatus = 'تحت الإصلاح';
-  else if(workshopStateOf(eqData.status)==='ready') newStatus = 'Working';
+  else if(workshopStateOf(eqData.status)==='ready' || (String(eqData.locationType||'').startsWith('workshop') && workshopStateOf(eqData.status)==='repair')) newStatus = 'Working';
   const newTrStatus = isReturn ? 'completed' : (t.transferType==='repair' ? 'in_workshop' : 'approved');
   const trPatch = {status:newTrStatus, approved_by: currentUser.name, approved_at:nowIso, approval_notes:notes};
   if(isReturn){
@@ -1297,7 +1320,7 @@ async function decideTransferImpl(id, approve){
     await fetchAll(); render(); return;
   }
   logAction(isReturn ? 'transfer.approve_return' : 'transfer.approve', 'transfer', id,
-    (isReturn ? 'اعتماد عودة المعدة '+t.equipmentName+' ('+t.equipmentCode+') من الورشة إلى '+t.fromLocation : 'اعتماد '+what),
+    (isReturn ? 'اعتماد عودة المعدة '+t.equipmentName+' ('+t.equipmentCode+') من الورشة إلى '+destLocation : 'اعتماد '+what),
     {notes, new_status:newStatus, to:destLocation}, t.equipmentCode);
   await fetchAll(); render();
 }
@@ -1321,7 +1344,7 @@ function renderWorkshopInventory(type){
         <option value="unset"${sel('unset')}>غير محددة</option>
       </select>
     </div>
-    <div class="tablewrap" style="margin-top:8px;"><table><thead><tr><th>الكود</th><th>الاسم</th><th>الحالة الحالية</th><th>تحديد الحالة</th><th>آخر تحديث</th></tr></thead>
+    <div class="tablewrap" style="margin-top:8px;"><table><thead><tr><th>الكود</th><th>الاسم</th><th>الحالة الحالية</th><th>تحديد الحالة</th><th>آخر تحديث</th><th></th></tr></thead>
     <tbody id="wsEqBody" data-type="${type}"></tbody></table></div>
   </div>`;
 }
@@ -1333,6 +1356,9 @@ function fillWorkshopEq(){
   if(q) list = list.filter(e=>(e.code||'').toLowerCase().includes(q) || (e.name||'').toLowerCase().includes(q));
   if(wsEqFilter) list = list.filter(e=>workshopStateOf(e.status)===wsEqFilter);
   list.sort((a,b)=>(a.name||'').localeCompare(b.name||'','ar'));
+  const trs = transferList();
+  const wsOpen = new Set(trs.filter(t=>t.transferType==='repair' && ['in_workshop','ready_return'].includes(t.status)).map(t=>t.equipmentCode));
+  const wsPending = new Set(trs.filter(t=>t.status==='pending').map(t=>t.equipmentCode));
   body.innerHTML = list.slice(0,400).map(e=>{
     const st = workshopStateOf(e.status);
     return `<tr>
@@ -1344,9 +1370,11 @@ function fillWorkshopEq(){
         <option value="تحت الإصلاح"${st==='repair'?' selected':''}>🔴 تحت الإصلاح</option>
       </select></td>
       <td class="muted">${e.statusUpdatedBy? esc(e.statusUpdatedBy)+' - '+fmtDate(e.statusUpdatedAt) : '—'}</td>
+      <td class="noprint">${wsOpen.has(e.code) ? '<span class="muted">ملف إصلاح مفتوح</span>' : (wsPending.has(e.code) ? '<span class="muted">طلب معلّق</span>' : `<button class="small secondary" onclick="startTransferFor('${esc(e.code)}')">🚚 نقل</button>`)}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="5" class="empty">لا توجد معدات</td></tr>';
+  }).join('') || '<tr><td colspan="6" class="empty">لا توجد معدات</td></tr>';
 }
+function startTransferFor(code){ prefillEquip = code; setTab('newtransfer'); }
 async function setWorkshopEquipState(code, value){
   if(!value) return;
   const oldStatus = (equipmentMap[code]||{}).status;
@@ -1492,6 +1520,9 @@ function renderWorkshopCard(t){
     ${!done? `<input type="file" id="winvoice_${t.id}" accept="image/*,application/pdf">` : ''}
     ${(!done && external) ? `<input type="number" min="0" step="1" id="winvoiceAmt_${t.id}" placeholder="قيمة الفاتورة (اختياري)" style="margin-top:6px;"><div class="hint">لرفع أكثر من فاتورة: ارفع واحدة واضغط "حفظ البيانات" ثم ارفع التالية.</div>` : ''}
     <div class="muted">${(t.invoices&&t.invoices.length)? invLinks(t) : 'لا توجد فواتير مرفوعة بعد'}</div>
+    ${(!done && !external && t.status==='in_workshop') ? (hasReturnTo ? `<div style="margin-top:10px;"><label>إعادة المعدة بعد الإصلاح إلى</label>
+      <select id="wreturn_${t.id}" class="searchable"><option value="">المشروع الأصلي: ${esc(t.fromLocation)}</option>${allProjectLocations().filter(l=>l!==t.fromLocation).map(l=>`<option value="${esc(l)}">${esc(l)}</option>`).join('')}</select>
+      <div class="hint">لو المعدة مطلوبة في مشروع آخر اختره هنا، وتعتمد الإدارة الوجهة.</div></div>` : '<div class="hint" style="margin-top:8px;">لتفعيل اختيار وجهة الإعادة شغّل ملف migration_11 في Supabase مرة واحدة.</div>') : ''}
     ${!done? `<div class="row" style="margin-top:10px;">
       <button class="secondary" onclick="saveWorkshopReport('${t.id}')">حفظ البيانات</button>
       ${t.status==='in_workshop' ? `<button onclick="finishRepair('${t.id}')">${external ? 'تم الإصلاح واستلام المعدة (إرسال للاعتماد)' : 'إنهاء الإصلاح وطلب إعادة المعدة'}</button>` : ''}
@@ -1532,6 +1563,8 @@ async function saveWorkshopReport(id){
 }
 function finishRepair(id){ return once('finish:'+id, ()=>finishRepairImpl(id)); }
 async function finishRepairImpl(id){
+  const retSel0 = document.getElementById('wreturn_'+id);
+  const retTo0 = retSel0 ? retSel0.value : '';   // نقرأها قبل الحفظ لأن الحفظ يعيد رسم الشاشة
   const savedOk = await saveWorkshopReport(id);
   if(savedOk===false) return;
   if(!confirm('سيتم إرسال طلب إعادة المعدة للإدارة للموافقة. متابعة؟')) return;
@@ -1542,16 +1575,17 @@ async function finishRepairImpl(id){
     return;
   }
   const patch = {status:'ready_return'};
+  if(retTo0) patch.return_to = retTo0; else if(t.returnTo) patch.return_to = null;
   if(!t.exitDate) patch.exit_date = new Date().toISOString().slice(0,10);
   const {error} = await sb.from('transfers').update(patch).eq('id', id);
-  if(error){ alert('حدث خطأ: '+error.message); return; }
+  if(error){ alert(retTo0 && /return_to/.test(error.message) ? 'لتفعيل اختيار وجهة الإعادة شغّل ملف migration_11 في Supabase مرة واحدة.' : 'حدث خطأ: '+error.message); return; }
   try{
     sendAdminEmail(
       `طلب إعادة معدة من الورشة: ${t.equipmentName}`,
-      (isExt ? `المشروع "${currentUser.name}" استلم المعدة من الورشة الخارجية "${t.toLocation}" بعد الإصلاح ويطلب اعتماد عودتها.\n\nمدة الإصلاح: ${daysBetween(t.entryDate,t.exitDate)} يوم\nما تم إصلاحه: ${t.workDone}` : `الورشة "${currentUser.name}" أنهت إصلاح المعدة وتطلب إعادتها للمشروع.\n\nالمعدة: ${t.equipmentName} (${t.equipmentCode})\nستعود إلى: ${t.fromLocation}\n\nيرجى الدخول للنظام لاعتماد إعادة المعدة.`)
+      (isExt ? `المشروع "${currentUser.name}" استلم المعدة من الورشة الخارجية "${t.toLocation}" بعد الإصلاح ويطلب اعتماد عودتها.\n\nمدة الإصلاح: ${daysBetween(t.entryDate,t.exitDate)} يوم\nما تم إصلاحه: ${t.workDone}` : `الورشة "${currentUser.name}" أنهت إصلاح المعدة وتطلب إعادتها للمشروع.\n\nالمعدة: ${t.equipmentName} (${t.equipmentCode})\nستعود إلى: ${retTo0 || t.fromLocation}${retTo0 ? ' (وجهة مختلفة عن المشروع الأصلي: '+t.fromLocation+')' : ''}\n\nيرجى الدخول للنظام لاعتماد إعادة المعدة.`)
     );
   }catch(mailErr){ console.warn('email notify failed (ignored)', mailErr); }
-  logAction('workshop.finish','transfer',id,(isExt?'استلام المعدة '+t.equipmentName+' من ورشة خارجية بعد الإصلاح':'إنهاء إصلاح المعدة '+t.equipmentName+' وطلب إعادتها')+' ('+t.equipmentCode+')',{exit_date:patch.exit_date||t.exitDate||null}, t.equipmentCode);
+  logAction('workshop.finish','transfer',id,(isExt?'استلام المعدة '+t.equipmentName+' من ورشة خارجية بعد الإصلاح':'إنهاء إصلاح المعدة '+t.equipmentName+' وطلب إعادتها')+' ('+t.equipmentCode+')',{exit_date:patch.exit_date||t.exitDate||null, return_to:patch.return_to||null}, t.equipmentCode);
   await fetchAll(); render();
 }
 
@@ -2877,7 +2911,7 @@ function attachHandlers(){
         trTabs.querySelectorAll('button').forEach(x=>x.classList.remove('active'));
         b.classList.add('active');
         let list = transferList();
-        if(currentUser.role!=='admin') list = list.filter(t=>t.fromLocation===currentUser.name || t.toLocation===currentUser.name);
+        if(currentUser.role!=='admin') list = list.filter(isMyTransfer);
         if(b.dataset.f!=='all') list = list.filter(t=>t.status===b.dataset.f);
         document.getElementById('trList').innerHTML = renderTransferCards(list);
       });
@@ -2914,6 +2948,13 @@ async function submitNewTransfer(){
     if(!parts){ alert('في حالة النقل الدائم يجب ذكر قطع الغيار والفلاتر المرسلة مع المعدة'); return; }
   }
   const eq = equipmentMap[eqCode];
+  if(transferList().some(t=>t.equipmentCode===eqCode && t.transferType==='repair' && ['in_workshop','ready_return'].includes(t.status))){
+    alert('هذه المعدة لها ملف إصلاح مفتوح. أنهِ الإصلاح من تبويب "ورشتي" بزر "إنهاء الإصلاح وطلب إعادة المعدة" واختر وجهة الإعادة هناك.'); return;
+  }
+  if(transferList().some(t=>t.equipmentCode===eqCode && t.status==='pending')){
+    alert('يوجد طلب نقل معلّق لنفس المعدة بانتظار الإدارة. انتظر قرار الإدارة أولاً.'); return;
+  }
+  if(currentUser.role==='workshop' && workshopStateOf(eq.status)==='repair' && !confirm('حالة هذه المعدة "تحت الإصلاح". هل تريد نقلها فعلاً؟')) return;
   const destType = type==='repair' ? (wasExternal ? 'workshop_external' : locType(dest)) : 'project';
 
   const payload = {
@@ -2984,6 +3025,7 @@ window.loadAuditLog = loadAuditLog;
 window.showAuditDetails = showAuditDetails;
 window.exportAuditExcel = exportAuditExcel;
 window.render = render;
+window.startTransferFor = startTransferFor;
 window.confirmLicenseOnlyImport = confirmLicenseOnlyImport;
 window.setDuesTab = setDuesTab;
 window.setDuesFilter = setDuesFilter;
